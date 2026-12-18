@@ -1,0 +1,14 @@
+manifest_version = 1
+
+[app]
+name = "hello-world"
+version = "0.1.0"
+description = "Says hello. The smallest app that does something."
+
+[execution]
+# Built by `cargo build --target wasm32-unknown-unknown --release` in this folder.
+entry = "target/wasm32-unknown-unknown/release/hello_world.wasm"
+
+[limits]
+memory_mb = 16
+timeout_ms = 1000

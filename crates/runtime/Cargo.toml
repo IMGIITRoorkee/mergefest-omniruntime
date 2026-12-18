@@ -1,0 +1,27 @@
+[package]
+name = "openrt-runtime"
+description = "Loads OpenRuntime apps and runs each one in its own limited Wasmtime instance."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+openrt-bundle.workspace = true
+openrt-host.workspace = true
+openrt-manifest.workspace = true
+thiserror.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
+
+# The end-to-end tests live in the top-level tests/ folder, and run with this crate's
+# tests: `cargo test -p openrt-runtime`, or `cargo test --workspace`.
+[[test]]
+name = "integration"
+path = "../../tests/integration/main.rs"
+
+[lints]
+workspace = true

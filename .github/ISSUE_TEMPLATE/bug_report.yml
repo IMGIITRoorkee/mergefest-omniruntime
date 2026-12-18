@@ -1,0 +1,35 @@
+name: Bug report
+description: Something in openrt behaves wrong, crashes or gives a confusing error.
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you see, and what did you expect to see instead? Paste the full error.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran, and the app.toml and app (or a small .wat file) that shows the bug.
+      placeholder: |
+        1. openrt new demo
+        2. Set memory_mb = 0 in app.toml
+        3. openrt verify demo
+    validations:
+      required: true
+  - type: input
+    id: openrt-version
+    attributes:
+      label: openrt version or commit
+      description: The output of `openrt --version`, or the commit you built from.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Rust version and operating system
+      placeholder: rustc 1.98.1 on Ubuntu 24.04, macOS 15 on Apple silicon, ...
+    validations:
+      required: true

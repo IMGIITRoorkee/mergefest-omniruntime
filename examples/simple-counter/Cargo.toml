@@ -1,0 +1,19 @@
+[package]
+name = "simple-counter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openrt-guest = { path = "../../crates/guest" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# Built on its own for wasm32-unknown-unknown, not as part of the main workspace.
+[workspace]

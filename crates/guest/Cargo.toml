@@ -1,0 +1,13 @@
+[package]
+name = "openrt-guest"
+description = "Write OpenRuntime apps in Rust: safe wrappers around the `openrt` host functions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Not `[lints] workspace = true`: this is the one crate that must use `unsafe`, to call
+# the functions the host provides.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

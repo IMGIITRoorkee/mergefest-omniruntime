@@ -1,0 +1,17 @@
+manifest_version = 1
+
+[app]
+name = "simple-counter"
+version = "0.1.0"
+description = "Counts how many times it has run, using its own storage."
+
+[execution]
+entry = "target/wasm32-unknown-unknown/release/simple_counter.wasm"
+
+[limits]
+memory_mb = 16
+timeout_ms = 1000
+
+[capabilities]
+# Asking isn't enough: run it with `openrt run --grant storage`.
+storage = true

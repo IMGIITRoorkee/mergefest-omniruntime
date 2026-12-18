@@ -1,0 +1,92 @@
+# Has write access, so it must never check out or run code from the PR.
+name: PR preview comment
+
+on:
+  workflow_run:
+    workflows: ["PR preview build"]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pr
+          path: pr
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check what the build recorded
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Both files come from a run of PR code, so trust nothing in them.
+          number="$(cat pr/number)"
+          if ! [[ "$number" =~ ^[0-9]+$ ]]; then
+            echo "Not a pull request number: $number"
+            exit 1
+          fi
+          url="$(cat pr/artifact-url)"
+          if ! [[ "$url" =~ ^https://github\.com/${REPO}/actions/runs/${RUN_ID}/artifacts/[0-9]+$ ]]; then
+            echo "Not an artifact of this run: $url"
+            exit 1
+          fi
+          pr_sha="$(gh api "repos/$REPO/pulls/$number" --jq .head.sha)"
+          if [ "$pr_sha" != "$HEAD_SHA" ]; then
+            # The pull request got new commits; their build will comment instead.
+            echo "Build is for $HEAD_SHA but pull request #$number is at $pr_sha; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Comment the download link
+        if: steps.pr.outputs.skip != 'true'
+        uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          ARTIFACT_URL: ${{ steps.pr.outputs.url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const number = Number(process.env.PR_NUMBER);
+            const marker = '<!-- openrt-preview -->';
+            const body = [
+              marker,
+              `**Try it:** [openrt-pr-${number}](${process.env.ARTIFACT_URL}), built from ${process.env.HEAD_SHA.slice(0, 7)}.`,
+              '',
+              'It holds `openrt` for Linux x86-64 and the example bundles. Unzip it, then:',
+              '',
+              '```sh',
+              'chmod +x openrt',
+              './openrt run hello-world-0.1.0.ort',
+              './openrt run --grant storage --repeat 3 simple-counter-0.1.0.ort',
+              '```',
+              '',
+              'You need to be signed in to GitHub to download it. It is kept for 7 days.',
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: number,
+            });
+            const existing = comments.find((c) => c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            }

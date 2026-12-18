@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest something openrt should do.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: Describe the app or host you're building, and what's missing or hard today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could openrt help?
+      description: Your idea. If it adds a host function or a manifest field, sketch it.
+  - type: textarea
+    id: security
+    attributes:
+      label: What could an app do with it?
+      description: Every new feature is something an untrusted app might use. What could go wrong, and which capability should guard it?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Anything you've tried instead?

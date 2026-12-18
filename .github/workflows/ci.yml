@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Test on Rust ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep in step with rust-version in Cargo.toml.
+          - name: "1.97 (minimum)"
+            toolchain: "1.97"
+          - name: stable
+            toolchain: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal \
+            --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup default "$TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.toolchain }}
+          workspaces: |
+            .
+            examples/hello-world
+            examples/simple-counter
+
+      - name: Check formatting
+        if: matrix.toolchain == 'stable'
+        run: |
+          cargo fmt --all --check
+          for app in examples/*/; do cargo fmt --check --manifest-path "$app/Cargo.toml"; done
+
+      - name: Lint with Clippy
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run the tests
+        run: cargo test --workspace
+
+      - name: Check the docs build without warnings
+        if: matrix.toolchain == 'stable'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Build the examples and run them end to end
+        run: |
+          cargo build -p openrt-cli
+          openrt="$PWD/target/debug/openrt"
+
+          for app in examples/*/; do
+            (cd "$app" && cargo build --target wasm32-unknown-unknown --release)
+          done
+
+          cd examples/hello-world
+          "$openrt" build
+          "$openrt" verify hello-world-0.1.0.ort
+          output="$("$openrt" run --quiet hello-world-0.1.0.ort)"
+          echo "$output"
+          test "$output" = "Hello from OpenRuntime!"
+
+          cd ../simple-counter
+          if "$openrt" run --quiet; then
+            echo "::error::simple-counter ran without being granted storage"
+            exit 1
+          fi
+          output="$("$openrt" run --quiet --grant storage --repeat 2)"
+          echo "$output"
+          test "$output" = "$(printf 'This app has run 1 time.\nThis app has run 2 times.')"
+
+  secrets:
+    name: No secrets committed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Scan the history with gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfLo gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --no-banner --redact .
+
+  workflows:
+    name: Workflows lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -sSfLo actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -color
+
+  passed:
+    # The one check branch protection requires, so matrix or job renames never break it.
+    name: CI passed
+    if: always()
+    needs: [test, secrets, workflows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Example apps are compiled to wasm32-unknown-unknown on their own; see examples/README.md.
+exclude = ["examples"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Keep in step with Wasmtime's minimum and the "minimum" job in .github/workflows/ci.yml.
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/IMGIITRoorkee/mergefest-openruntime"
+
+[workspace.dependencies]
+openrt-bundle = { path = "crates/bundle", version = "0.1.0" }
+openrt-host = { path = "crates/host", version = "0.1.0" }
+openrt-manifest = { path = "crates/manifest", version = "0.1.0" }
+openrt-runtime = { path = "crates/runtime", version = "0.1.0" }
+
+anyhow = "1"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+thiserror = "2"
+toml = "1"
+# Only what's needed to run core modules. The defaults also pull in the component
+# model, GC, threads and async, which OpenRuntime doesn't use and which double the build time.
+wasmtime = { version = "51", default-features = false, features = [
+    "addr2line",
+    "anyhow",
+    "cranelift",
+    "demangle",
+    "parallel-compilation",
+    "runtime",
+    "std",
+] }
+wat = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# Debug info for Wasmtime and Cranelift takes gigabytes of disk. Panics still name the
+# file and line without it. Set CARGO_PROFILE_DEV_DEBUG=true when you need a debugger.
+[profile.dev]
+debug = false
+strip = "debuginfo"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

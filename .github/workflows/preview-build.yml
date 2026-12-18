@@ -1,0 +1,72 @@
+# Runs untrusted PR code, so read-only. preview-comment.yml posts the result.
+name: PR preview build
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: preview
+          # Only main's builds write the cache; PRs read it.
+          save-if: false
+          workspaces: |
+            .
+            examples/hello-world
+            examples/simple-counter
+
+      - name: Build openrt and the example bundles
+        run: |
+          cargo build --release -p openrt-cli
+          mkdir -p preview/try
+          cp target/release/openrt preview/try/
+          for app in examples/*/; do
+            (cd "$app" && cargo build --target wasm32-unknown-unknown --release)
+            ./target/release/openrt build "$app" --output "preview/try/$(basename "$app")-0.1.0.ort"
+          done
+          ./target/release/openrt run --quiet preview/try/hello-world-0.1.0.ort
+
+      - name: Upload openrt and the bundles
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: openrt-pr-${{ github.event.pull_request.number }}
+          path: preview/try
+          retention-days: 7
+
+      - name: Record what the comment needs
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          mkdir pr
+          echo "$PR_NUMBER" > pr/number
+          echo "$ARTIFACT_URL" > pr/artifact-url
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pr
+          path: pr
+          retention-days: 7

@@ -1,0 +1,319 @@
+//! What apps can call.
+//!
+//! An app is a WebAssembly module. Everything it can do besides compute comes from the
+//! functions it imports from the `openrt` module, listed in [`FUNCTIONS`]. Nothing else is
+//! offered: an app that imports anything else (WASI included) isn't loaded.
+//!
+//! All parameters and results are `i32`. Pointers and lengths point into the app's
+//! exported `memory`, and every one is checked before it's used. Problems an app should
+//! handle, such as a full quota, come back as a [`status`] code. Misuse that only a broken
+//! or hostile app would commit, such as a pointer outside its memory, stops the app.
+//!
+//! - [`capabilities`]: who may call what. Every function that needs a capability checks
+//!   it first.
+//! - [`storage`]: each app's key-value storage.
+//!
+//! The functions are described for app authors in `docs/application-format.md`.
+
+use std::sync::Arc;
+
+use openrt_manifest::Capability;
+use wasmtime::{Caller, Extern, FuncType, Linker, ValType};
+
+pub mod capabilities;
+pub mod storage;
+
+pub use capabilities::{CapabilityDenied, Grants};
+pub use storage::{AppStorage, Storage, StorageError};
+
+/// The import module every host function lives in.
+pub const MODULE: &str = "openrt";
+
+/// The most log output one run may write, in bytes.
+pub const MAX_LOG_BYTES: usize = 1024 * 1024;
+
+/// Status codes that host functions return.
+pub mod status {
+    /// It worked.
+    pub const OK: i32 = 0;
+    /// The key isn't set.
+    pub const NOT_FOUND: i32 = -1;
+    /// The app would be storing more than it may.
+    pub const QUOTA_EXCEEDED: i32 = -2;
+    /// The key is empty or longer than 256 bytes.
+    pub const INVALID_KEY: i32 = -3;
+}
+
+/// A function an app may import from [`MODULE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostFunction {
+    /// The import name.
+    pub name: &'static str,
+    /// The number of `i32` parameters.
+    pub params: usize,
+    /// The number of `i32` results: 0 or 1.
+    pub results: usize,
+    /// The capability needed to call it, if any.
+    pub capability: Option<Capability>,
+}
+
+impl HostFunction {
+    /// The signature, e.g. `(i32, i32) -> i32`.
+    pub fn signature(&self) -> String {
+        let params = vec!["i32"; self.params].join(", ");
+        match self.results {
+            0 => format!("({params})"),
+            _ => format!("({params}) -> i32"),
+        }
+    }
+
+    /// Whether `ty` is this function's type.
+    pub fn matches(&self, ty: &FuncType) -> bool {
+        ty.params().len() == self.params
+            && ty.results().len() == self.results
+            && ty
+                .params()
+                .chain(ty.results())
+                .all(|t| matches!(t, ValType::I32))
+    }
+}
+
+/// Every host function.
+pub const FUNCTIONS: &[HostFunction] = &[
+    HostFunction {
+        name: "log",
+        params: 2,
+        results: 0,
+        capability: None,
+    },
+    HostFunction {
+        name: "storage_get",
+        params: 4,
+        results: 1,
+        capability: Some(Capability::Storage),
+    },
+    HostFunction {
+        name: "storage_set",
+        params: 4,
+        results: 1,
+        capability: Some(Capability::Storage),
+    },
+];
+
+/// Looks up a host function by its import name.
+pub fn function(name: &str) -> Option<&'static HostFunction> {
+    FUNCTIONS.iter().find(|f| f.name == name)
+}
+
+/// Receives each line an app logs.
+pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What host functions need to know about the app that is running. One per run.
+pub struct HostState {
+    grants: Grants,
+    storage: Option<AppStorage>,
+    log: LogSink,
+    logged_bytes: usize,
+}
+
+impl HostState {
+    /// State for one run. Give `storage` only if storage was granted; the functions check
+    /// `grants` either way.
+    pub fn new(grants: Grants, storage: Option<AppStorage>, log: LogSink) -> Self {
+        Self {
+            grants,
+            storage,
+            log,
+            logged_bytes: 0,
+        }
+    }
+}
+
+/// A host function was misused. The app is stopped with this error.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    /// The app doesn't export its memory as `memory`.
+    #[error("`{function}` needs the app to export its memory as `memory`")]
+    NoMemory {
+        /// The function that was called.
+        function: &'static str,
+    },
+    /// A pointer and length reach outside the app's memory.
+    #[error("`{function}` was given a pointer outside the app's memory")]
+    OutOfBounds {
+        /// The function that was called.
+        function: &'static str,
+    },
+    /// A log line is not UTF-8 text.
+    #[error("`openrt.log` was given text that is not valid UTF-8")]
+    InvalidUtf8,
+    /// The run logged more than [`MAX_LOG_BYTES`].
+    #[error("the app logged more than {MAX_LOG_BYTES} bytes")]
+    LogLimit,
+    /// Storage was granted, but the host didn't provide any.
+    #[error("the app was granted storage, but the host has none to give it")]
+    NoStorage,
+}
+
+/// Adds every host function to `linker`. `get` finds the [`HostState`] in the store.
+pub fn add_to_linker<T: 'static>(
+    linker: &mut Linker<T>,
+    get: fn(&mut T) -> &mut HostState,
+) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        MODULE,
+        "log",
+        move |mut caller: Caller<'_, T>, ptr: i32, len: i32| -> wasmtime::Result<()> {
+            const NAME: &str = "openrt.log";
+            let bytes = read(&mut caller, NAME, ptr, len)?;
+            let line = String::from_utf8(bytes).map_err(|_| HostError::InvalidUtf8)?;
+            let state = get(caller.data_mut());
+            state.logged_bytes += line.len();
+            if state.logged_bytes > MAX_LOG_BYTES {
+                return Err(HostError::LogLimit.into());
+            }
+            (state.log)(&line);
+            Ok(())
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "storage_get",
+        move |mut caller: Caller<'_, T>,
+              key_ptr: i32,
+              key_len: i32,
+              buf_ptr: i32,
+              buf_len: i32|
+              -> wasmtime::Result<i32> {
+            const NAME: &str = "openrt.storage_get";
+            // The capability check comes before anything else.
+            let storage = storage(get(caller.data_mut()), NAME)?;
+            let key = read(&mut caller, NAME, key_ptr, key_len)?;
+            let Some(value) = storage.get(&key) else {
+                return Ok(status::NOT_FOUND);
+            };
+            // Copy the value only if it fits. Either way, return its length, so an app
+            // with a buffer that's too small can grow it and ask again.
+            if value.len() <= buf_len as u32 as usize {
+                write(&mut caller, NAME, buf_ptr, &value)?;
+            }
+            Ok(i32::try_from(value.len()).unwrap_or(i32::MAX))
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "storage_set",
+        move |mut caller: Caller<'_, T>,
+              key_ptr: i32,
+              key_len: i32,
+              value_ptr: i32,
+              value_len: i32|
+              -> wasmtime::Result<i32> {
+            const NAME: &str = "openrt.storage_set";
+            // The capability check comes before anything else.
+            let storage = storage(get(caller.data_mut()), NAME)?;
+            let key = read(&mut caller, NAME, key_ptr, key_len)?;
+            let value = read(&mut caller, NAME, value_ptr, value_len)?;
+            Ok(match storage.set(&key, &value) {
+                Ok(()) => status::OK,
+                Err(StorageError::InvalidKey) => status::INVALID_KEY,
+                Err(StorageError::QuotaExceeded) => status::QUOTA_EXCEEDED,
+            })
+        },
+    )?;
+
+    Ok(())
+}
+
+/// The capability check for storage functions.
+fn storage(state: &mut HostState, function: &'static str) -> wasmtime::Result<AppStorage> {
+    state.grants.require(Capability::Storage, function)?;
+    state
+        .storage
+        .clone()
+        .ok_or_else(|| HostError::NoStorage.into())
+}
+
+/// The app's exported memory.
+fn memory<T>(
+    caller: &mut Caller<'_, T>,
+    function: &'static str,
+) -> wasmtime::Result<wasmtime::Memory> {
+    caller
+        .get_export("memory")
+        .and_then(Extern::into_memory)
+        .ok_or_else(|| HostError::NoMemory { function }.into())
+}
+
+/// The bytes `ptr..ptr + len` of a memory of `size` bytes, if they fit.
+fn range(ptr: i32, len: i32, size: usize) -> Option<std::ops::Range<usize>> {
+    // Pointers and lengths are unsigned in wasm32; read the bits that way.
+    let start = ptr as u32 as usize;
+    let end = start.checked_add(len as u32 as usize)?;
+    (end <= size).then_some(start..end)
+}
+
+/// Copies `len` bytes at `ptr` out of the app's memory.
+fn read<T>(
+    caller: &mut Caller<'_, T>,
+    function: &'static str,
+    ptr: i32,
+    len: i32,
+) -> wasmtime::Result<Vec<u8>> {
+    let memory = memory(caller, function)?;
+    let data = memory.data(&*caller);
+    let range = range(ptr, len, data.len()).ok_or(HostError::OutOfBounds { function })?;
+    Ok(data[range].to_vec())
+}
+
+/// Copies `bytes` into the app's memory at `ptr`.
+fn write<T>(
+    caller: &mut Caller<'_, T>,
+    function: &'static str,
+    ptr: i32,
+    bytes: &[u8],
+) -> wasmtime::Result<()> {
+    let memory = memory(caller, function)?;
+    let data = memory.data_mut(&mut *caller);
+    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    let range = range(ptr, len, data.len()).ok_or(HostError::OutOfBounds { function })?;
+    data[range].copy_from_slice(bytes);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Engine, Module, Store};
+
+    #[test]
+    fn pointers_outside_the_apps_memory_are_refused() {
+        // Asks the host to log 100 bytes starting 10 bytes before the end of its memory.
+        let wat = r#"(module
+            (import "openrt" "log" (func $log (param i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "run") (call $log (i32.const 65526) (i32.const 100))))"#;
+        let engine = Engine::default();
+        let module = Module::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
+        let mut linker = Linker::new(&engine);
+        add_to_linker(&mut linker, |state: &mut HostState| state).unwrap();
+        let log: LogSink = Arc::new(|line: &str| panic!("nothing should be logged, got {line}"));
+        let mut store = Store::new(&engine, HostState::new(Grants::default(), None, log));
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance
+            .get_typed_func::<(), ()>(&mut store, "run")
+            .unwrap();
+
+        let err = run.call(&mut store, ()).unwrap_err();
+
+        assert!(
+            matches!(
+                err.downcast_ref::<HostError>(),
+                Some(HostError::OutOfBounds { .. })
+            ),
+            "{err:?}"
+        );
+    }
+}

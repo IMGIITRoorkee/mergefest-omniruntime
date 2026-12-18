@@ -1,0 +1,13 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Bundles and app data made by openrt
+*.ort
+.openrt/
+
+# IDEs and editors
+.idea/
+.vscode/
+*.swp
+.DS_Store

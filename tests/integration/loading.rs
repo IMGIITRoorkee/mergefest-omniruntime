@@ -54,3 +54,11 @@ fn only_valid_binary_modules_are_loaded() {
         assert!(matches!(err, LoadError::InvalidModule(_)), "{err}");
     }
 }
+
+#[test]
+fn a_module_may_have_only_one_memory() {
+    let err = load_wat(r#"(module (memory (export "memory") 1) (memory 1) (func (export "run")))"#)
+        .err()
+        .unwrap();
+    assert!(matches!(err, LoadError::InvalidModule(_)), "{err}");
+}

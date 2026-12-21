@@ -61,6 +61,9 @@ pub(crate) fn engine() -> wasmtime::Result<Engine> {
     let mut config = Config::new();
     config.consume_fuel(true);
     config.epoch_interruption(true);
+    // `memory_mb` is checked for each memory as it grows, so it only limits the whole app
+    // if there is just one.
+    config.wasm_multi_memory(false);
     Engine::new(&config)
 }
 

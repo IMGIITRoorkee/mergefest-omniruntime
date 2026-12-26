@@ -43,6 +43,7 @@ wasmtime = { version = "51", default-features = false, features = [
     "std",
 ] }
 wat = "1"
+zstd = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -90,9 +90,16 @@ These stop the app instead of returning a code: a pointer outside its memory, lo
 
 In Rust, [`omnirt-guest`](../crates/guest) wraps all of this. `omnirt_guest::storage::delete(key)` returns `Ok(true)` for a deletion, `Ok(false)` for a missing key and `Err(StorageError::InvalidKey)` for an invalid key. Deleting a key frees the space used by both the key and its value. A subsequent `storage_get` returns `-1` until the key is set again.
 
-## Bundles (format 1)
+## Bundles (formats 1 and 2)
 
-A `.omni` file is a tar archive. You can list one with `tar tvf app.omni`.
+A `.omni` file packs the app's files in a deterministic tar archive:
+
+- **Format 1** (default in `omnirt build`): an uncompressed tar archive. List it with `tar tvf app.omni`.
+- **Format 2** (`omnirt build --format 2`): the same deterministic tar archive compressed as a single-threaded zstd stream at level 3 (magic bytes `28 B5 2F FD`). List it with:
+
+  ```sh
+  zstd -dc app.omni | tar -tvf -
+  ```
 
 ```text
 simple_counter-0.1.0.omni
@@ -108,11 +115,20 @@ The first file is always `omnirt-bundle.json`, the index:
 {"format":1,"files":[{"path":"app.toml","size":291,"blake3":"5d1c…"},{"path":"target/…/simple_counter.wasm","size":20811,"blake3":"a07e…"}]}
 ```
 
-It lists every other file, in order, with its size and the BLAKE3 hash of its contents. Every tar header is written the same way, so the same app always gives the same bytes.
+Format 2 writes `"format": 2` in its archive index. It lists every other file, in path order, with its uncompressed size and the BLAKE3 hash of its contents. Every tar header is written the same way (mode `0644`, owner `0`, mtime `0`), and format 2 fixes zstd compression to level 3, single-threaded, with the encoder version pinned in `Cargo.lock`, so the same app always gives the same bytes.
 
-The bundle's **digest** is the BLAKE3 hash of the index. Because the index holds every file's hash, changing any byte of any file changes the digest.
+The bundle's **digest** is always the BLAKE3 hash of the canonical format 1 index JSON (`"format": 1` with the path-sorted `path`, uncompressed `size`, and `blake3` entries). Because the index holds every file's hash, changing any byte of any file changes the digest, while changing the bundle format or zstd compression level keeps the digest identical.
 
-A bundle is refused, before anything in it is used, if the index isn't first or can't be read, a file isn't in the index or is missing from the bundle, a hash doesn't match, the signature is invalid, a path leaves the bundle (`..`, `/` at the start, `\`), an entry isn't a regular file, the files add up to more than 64 MiB, or `app.toml` is invalid. Unpacking never overwrites existing files.
+`omnirt verify` prints the detected format (`Format 1` or `Format 2`) for `.omni` files (and `"format": 1` or `2` with `--json`; `null` for app folders). `omnirt sign` preserves the input bundle's format.
+
+To defend against zip bombs and malformed archives, `omnirt` detects format 2 from the first 4 bytes and enforces these limits before anything in the bundle is used:
+
+- the container format must match `omnirt-bundle.json`'s `format` field (format 1 requires an uncompressed tar; format 2 requires a zstd stream);
+- the zstd decoder memory window is capped at 64 MiB (`window_log_max = 26`);
+- the decompressed stream is read through a bounded reader whose initial limit covers `omnirt-bundle.json` and, once the index is parsed, is raised to cover the index, an optional signature, the declared file sizes, up to 1 KiB of tar header/padding overhead per listed file, and tar end-of-archive blocks;
+- `omnirt-bundle.json` is capped at 4 MiB, `omnirt-signature.json` at 16 KiB, and declared file sizes are checked for overflow, duplicate paths, and the 64 MiB total before unpacking any files.
+
+A bundle is also refused if the index isn't first or can't be read, a file isn't in the index or is missing from the bundle, a hash doesn't match, the signature is invalid, a path leaves the bundle (`..`, `/` at the start, `\`), an entry isn't a regular file, the files add up to more than 64 MiB, or `app.toml` is invalid. Unpacking never overwrites existing files.
 
 ## Signing bundles
 

@@ -1,6 +1,9 @@
 //! Packs an app into one `.omni` file, and checks and unpacks it again.
 //!
-//! A bundle (format 1) is a tar archive:
+//! A bundle is a deterministic tar archive containing the app's files:
+//!
+//! - **Format 1:** an uncompressed tar archive.
+//! - **Format 2:** the same deterministic tar archive compressed as a zstd stream.
 //!
 //! ```text
 //! hello_world-0.1.0.omni
@@ -12,14 +15,14 @@
 //!
 //! The index always comes first, followed optionally by `omnirt-signature.json` for signed
 //! bundles, and then the files in order of their paths. Every tar header is written the
-//! same way (mode 0644, owner 0, time 0), so packing the same app twice gives the same
-//! bytes. The bundle's [`Digest`] is the BLAKE3 hash of the index, which lists the hash of
-//! every file, so it changes if any byte of any file does (and stays the same when a bundle
-//! is signed).
+//! same way (mode 0644, owner 0, time 0), and format 2 uses fixed single-threaded zstd
+//! settings (level 3), so packing the same app twice gives the same bytes. The bundle's
+//! [`Digest`] is always the BLAKE3 hash of the canonical format 1 index JSON, so it stays
+//! identical across format 1, format 2, compression levels, and signing.
 //!
-//! [`Bundle::read`] checks everything before anything is used: the index comes first, any
-//! signature is strictly verified against the index digest, the index lists exactly the
-//! application files present, every hash matches, and every path stays inside the bundle.
+//! [`Bundle::read`] detects the container format from the first four bytes, rejects
+//! container/index mismatches, bounds zstd decoder memory and decompressed output, and
+//! checks every hash, path, and signature before anything is used.
 //!
 //! The full format is in `docs/application-format.md`.
 
@@ -30,20 +33,83 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use omnirt_manifest::{Manifest, ManifestError};
 use serde::{Deserialize, Serialize};
 
 pub use signing::{BundleSignature, PublicKey, SIGNATURE_PATH, SigningKey, parse_trusted_keys};
 
-/// The bundle format this crate writes and reads.
+/// The uncompressed bundle format version (format 1).
 pub const FORMAT_VERSION: u32 = 1;
+/// The zstd-compressed bundle format version (format 2).
+pub const FORMAT_VERSION_V2: u32 = 2;
 /// The name of the index, the first file in every bundle.
 pub const INDEX_PATH: &str = "omnirt-bundle.json";
 /// The name of the manifest inside a bundle.
 pub const MANIFEST_PATH: &str = "app.toml";
 /// The most bytes of files a bundle may hold.
 pub const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_LEVEL: i32 = 3;
+const ZSTD_WINDOW_LOG_MAX: u32 = 26;
+const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
+const MAX_TAR_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = MAX_BUNDLE_BYTES + MAX_TAR_OVERHEAD_BYTES;
+
+/// The container format of a `.omni` bundle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BundleFormat {
+    /// Uncompressed deterministic tar archive.
+    #[default]
+    V1 = FORMAT_VERSION,
+    /// Deterministic tar archive compressed with zstd (level 3, single-threaded).
+    V2 = FORMAT_VERSION_V2,
+}
+
+impl BundleFormat {
+    /// The numeric format version stored in `omnirt-bundle.json`.
+    pub fn version(self) -> u32 {
+        self as u32
+    }
+}
+
+impl fmt::Display for BundleFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.version())
+    }
+}
+
+impl TryFrom<u32> for BundleFormat {
+    type Error = BundleError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            FORMAT_VERSION => Ok(Self::V1),
+            FORMAT_VERSION_V2 => Ok(Self::V2),
+            other => Err(invalid(format!(
+                "unsupported bundle format {other}; expected 1 or 2"
+            ))),
+        }
+    }
+}
+
+impl FromStr for BundleFormat {
+    type Err = BundleError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "1" => Ok(Self::V1),
+            "2" => Ok(Self::V2),
+            other => Err(invalid(format!(
+                "unsupported bundle format `{other}`; expected 1 or 2"
+            ))),
+        }
+    }
+}
 
 /// Why a bundle couldn't be made, read, signed or unpacked.
 #[derive(Debug, thiserror::Error)]
@@ -113,13 +179,14 @@ struct IndexEntry {
     blake3: String,
 }
 
-/// A checked app: its manifest, every file, and an optional verified signature, held in
-/// memory.
+/// A checked app: its manifest, every file, an optional verified signature, and the
+/// bundle format it was read from (if read from a `.omni` archive), held in memory.
 #[derive(Clone, Debug)]
 pub struct Bundle {
     manifest: Manifest,
     files: BTreeMap<String, Vec<u8>>,
     signature: Option<BundleSignature>,
+    format: Option<BundleFormat>,
 }
 
 impl Bundle {
@@ -152,13 +219,20 @@ impl Bundle {
 
     /// Makes a bundle from files already in memory, keyed by their path in the bundle.
     pub fn from_files(files: BTreeMap<String, Vec<u8>>) -> Result<Self, BundleError> {
+        Self::from_files_with_limit(files, MAX_BUNDLE_BYTES)
+    }
+
+    fn from_files_with_limit(
+        files: BTreeMap<String, Vec<u8>>,
+        max_bundle_bytes: u64,
+    ) -> Result<Self, BundleError> {
         for path in files.keys() {
             check_path(path)?;
         }
         let total: u64 = files.values().map(|data| data.len() as u64).sum();
-        if total > MAX_BUNDLE_BYTES {
+        if total > max_bundle_bytes {
             return Err(invalid(format!(
-                "it holds {total} bytes of files; the most is {MAX_BUNDLE_BYTES}"
+                "it holds {total} bytes of files; the most is {max_bundle_bytes}"
             )));
         }
         let manifest_bytes = files
@@ -172,6 +246,7 @@ impl Bundle {
             manifest,
             files,
             signature: None,
+            format: None,
         })
     }
 
@@ -203,8 +278,14 @@ impl Bundle {
         self.signature.as_ref().map(BundleSignature::public_key)
     }
 
-    /// Returns a signed copy of this bundle using `key`. The bundle's [`Digest`] is
-    /// unchanged.
+    /// The container format this bundle was read from, or `None` when built from a folder
+    /// or files in memory.
+    pub fn format(&self) -> Option<BundleFormat> {
+        self.format
+    }
+
+    /// Returns a signed copy of this bundle using `key`. The bundle's [`Digest`] and
+    /// detected [`BundleFormat`] are unchanged.
     pub fn sign(&self, key: &SigningKey) -> Self {
         let mut signed = self.clone();
         signed.signature = Some(BundleSignature::sign(self.digest(), key));
@@ -216,9 +297,9 @@ impl Bundle {
         format!("{}-{}.omni", self.manifest.name, self.manifest.version)
     }
 
-    fn index_bytes(&self) -> Vec<u8> {
+    fn index_bytes_for(&self, format: BundleFormat) -> Vec<u8> {
         let index = Index {
-            format: FORMAT_VERSION,
+            format: format.version(),
             files: self
                 .files
                 .iter()
@@ -233,18 +314,21 @@ impl Bundle {
         serde_json::to_vec(&index).unwrap_or_default()
     }
 
-    /// The hash that identifies this bundle's contents.
+    fn index_bytes(&self) -> Vec<u8> {
+        self.index_bytes_for(BundleFormat::V1)
+    }
+
+    /// The hash that identifies this bundle's contents. Always hashes the canonical
+    /// format 1 index so the digest stays identical across formats and compression levels.
     pub fn digest(&self) -> Digest {
         Digest(blake3::hash(&self.index_bytes()))
     }
 
-    /// The bundle as bytes. The same files (and signature, if any) always give the same
-    /// bytes.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    fn to_tar_bytes(&self, format: BundleFormat) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         // Writing to a Vec can only fail if a path is too long for tar, and
         // `check_path` has already ruled that out.
-        let _ = append(&mut builder, INDEX_PATH, &self.index_bytes());
+        let _ = append(&mut builder, INDEX_PATH, &self.index_bytes_for(format));
         if let Some(sig) = &self.signature {
             let _ = append(&mut builder, SIGNATURE_PATH, &sig.to_json_bytes());
         }
@@ -254,84 +338,80 @@ impl Bundle {
         builder.into_inner().unwrap_or_default()
     }
 
-    /// Writes the bundle to `path`.
+    /// The bundle as format 1 bytes. The same files (and signature, if any) always give
+    /// the same bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.to_bytes_with_format(BundleFormat::V1)
+    }
+
+    /// The bundle encoded in `format`. The same files, format, and signature always give
+    /// the same bytes.
+    pub fn to_bytes_with_format(&self, format: BundleFormat) -> Vec<u8> {
+        let tar_bytes = self.to_tar_bytes(format);
+        match format {
+            BundleFormat::V1 => tar_bytes,
+            BundleFormat::V2 => encode_zstd(&tar_bytes, ZSTD_LEVEL).unwrap_or_default(),
+        }
+    }
+
+    /// Writes the bundle to `path` using format 1.
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> Result<(), BundleError> {
+        self.write_to_path_with_format(path, BundleFormat::V1)
+    }
+
+    /// Writes the bundle to `path` using `format`.
+    pub fn write_to_path_with_format(
+        &self,
+        path: impl AsRef<Path>,
+        format: BundleFormat,
+    ) -> Result<(), BundleError> {
         let path = path.as_ref();
-        fs::write(path, self.to_bytes()).map_err(|source| BundleError::Io {
+        fs::write(path, self.to_bytes_with_format(format)).map_err(|source| BundleError::Io {
             path: path.to_path_buf(),
             source,
         })
     }
 
-    /// Reads and checks a bundle, including its signature if present.
+    /// Reads and checks a format 1 or format 2 bundle, including its signature if present.
     pub fn read(input: impl Read) -> Result<Self, BundleError> {
-        let mut archive = tar::Archive::new(input);
-        let mut entries = archive.entries().map_err(invalid)?;
+        Self::read_with_limits(input, MAX_BUNDLE_BYTES, MAX_DECOMPRESSED_BYTES)
+    }
 
-        let mut first = entries
-            .next()
-            .ok_or_else(|| invalid("the archive is empty"))?
-            .map_err(invalid)?;
-        if entry_path(&first)? != INDEX_PATH {
-            return Err(invalid(format!("the first file must be {INDEX_PATH}")));
+    fn read_with_limits(
+        mut input: impl Read,
+        max_bundle_bytes: u64,
+        max_decompressed_bytes: u64,
+    ) -> Result<Self, BundleError> {
+        let prefix = read_prefix(&mut input)?;
+        if prefix.is_empty() {
+            return Err(invalid("the archive is empty"));
         }
-        let raw_index = read_entry(&mut first)?;
-        let index: Index = serde_json::from_slice(&raw_index)
-            .map_err(|e| invalid(format!("{INDEX_PATH} can't be read: {e}")))?;
-        if index.format != FORMAT_VERSION {
-            return Err(invalid(format!(
-                "it uses format {}, but this omnirt reads format {FORMAT_VERSION}",
-                index.format
-            )));
-        }
-        let mut expected: BTreeMap<String, IndexEntry> = index
-            .files
-            .into_iter()
-            .map(|entry| (entry.path.clone(), entry))
-            .collect();
-
-        let mut signature = None;
-        let mut files = BTreeMap::new();
-        for (idx, entry) in entries.enumerate() {
-            let mut entry = entry.map_err(invalid)?;
-            let path = entry_path(&entry)?;
-            if path == SIGNATURE_PATH {
-                if idx != 0 || signature.is_some() {
-                    return Err(invalid(format!(
-                        "{SIGNATURE_PATH} must appear at most once, right after {INDEX_PATH}"
-                    )));
-                }
-                let data = read_entry(&mut entry)?;
-                let sig = BundleSignature::from_json_bytes(&data)?;
-                signature = Some(sig);
-                continue;
+        let container_format = if prefix.as_slice() == ZSTD_MAGIC {
+            BundleFormat::V2
+        } else {
+            BundleFormat::V1
+        };
+        let chained = io::Cursor::new(prefix).chain(input);
+        match container_format {
+            BundleFormat::V2 => {
+                let mut decoder = zstd::stream::read::Decoder::new(chained).map_err(invalid)?;
+                decoder
+                    .window_log_max(ZSTD_WINDOW_LOG_MAX)
+                    .map_err(invalid)?;
+                read_tar_archive(
+                    BoundedReader::new(decoder, max_decompressed_bytes),
+                    container_format,
+                    max_bundle_bytes,
+                    max_decompressed_bytes,
+                )
             }
-            // Removing it means a second copy of the same path is refused too.
-            let listed = expected.remove(&path).ok_or_else(|| {
-                invalid(format!(
-                    "`{path}` is not listed in the index, or appears twice"
-                ))
-            })?;
-            let data = read_entry(&mut entry)?;
-            if data.len() as u64 != listed.size
-                || blake3::hash(&data).to_hex().as_str() != listed.blake3
-            {
-                return Err(BundleError::HashMismatch(path));
-            }
-            files.insert(path, data);
+            BundleFormat::V1 => read_tar_archive(
+                BoundedReader::new(chained, max_decompressed_bytes),
+                container_format,
+                max_bundle_bytes,
+                max_decompressed_bytes,
+            ),
         }
-        if let Some(path) = expected.keys().next() {
-            return Err(invalid(format!(
-                "`{path}` is listed in the index but missing"
-            )));
-        }
-        // Checks the paths, the total size and the manifest.
-        let mut bundle = Self::from_files(files)?;
-        if let Some(sig) = &signature {
-            sig.verify(bundle.digest())?;
-        }
-        bundle.signature = signature;
-        Ok(bundle)
     }
 
     /// Reads and checks the bundle at `path`.
@@ -494,15 +574,195 @@ fn entry_path<R: Read>(entry: &tar::Entry<'_, R>) -> Result<String, BundleError>
     Ok(path)
 }
 
-/// Reads one entry, refusing anything too big before reading it.
-fn read_entry<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<Vec<u8>, BundleError> {
+/// Reads one entry, refusing anything that exceeds `limit` before or while reading it.
+fn read_entry_bounded<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    limit: u64,
+    label: &str,
+) -> Result<Vec<u8>, BundleError> {
     let size = entry.header().size().map_err(invalid)?;
-    if size > MAX_BUNDLE_BYTES {
-        return Err(invalid(format!("a file is {size} bytes, which is too big")));
+    if size > limit {
+        return Err(invalid(format!(
+            "`{label}` is {size} bytes, which exceeds the {limit}-byte limit"
+        )));
     }
     let mut data = Vec::new();
-    entry.read_to_end(&mut data).map_err(invalid)?;
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(invalid)?;
+    if data.len() as u64 > limit {
+        return Err(invalid(format!("`{label}` exceeds the {limit}-byte limit")));
+    }
     Ok(data)
+}
+
+/// Reads up to 4 bytes to detect whether a stream starts with the zstd frame magic.
+fn read_prefix(input: &mut impl Read) -> Result<Vec<u8>, BundleError> {
+    let mut prefix = Vec::with_capacity(ZSTD_MAGIC.len());
+    let mut buf = [0u8; 4];
+    while prefix.len() < ZSTD_MAGIC.len() {
+        let read = input.read(&mut buf[prefix.len()..]).map_err(invalid)?;
+        if read == 0 {
+            break;
+        }
+        prefix.extend_from_slice(&buf[prefix.len()..prefix.len() + read]);
+    }
+    Ok(prefix)
+}
+
+/// Wraps a reader and errors immediately if the stream produces more than `limit` bytes.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("decompressed bundle exceeds the {}-byte limit", self.limit),
+            ));
+        }
+        let max_read = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn read_tar_archive<R: Read>(
+    input: R,
+    container_format: BundleFormat,
+    max_bundle_bytes: u64,
+    max_decompressed_bytes: u64,
+) -> Result<Bundle, BundleError> {
+    let mut archive = tar::Archive::new(input);
+    let mut entries = archive.entries().map_err(invalid)?;
+
+    let mut first = entries
+        .next()
+        .ok_or_else(|| invalid("the archive is empty"))?
+        .map_err(invalid)?;
+    if entry_path(&first)? != INDEX_PATH {
+        return Err(invalid(format!("the first file must be {INDEX_PATH}")));
+    }
+    let max_index_bytes = MAX_INDEX_BYTES.min(max_decompressed_bytes);
+    let raw_index = read_entry_bounded(&mut first, max_index_bytes, INDEX_PATH)?;
+    let index: Index = serde_json::from_slice(&raw_index)
+        .map_err(|e| invalid(format!("{INDEX_PATH} can't be read: {e}")))?;
+
+    match (container_format, index.format) {
+        (BundleFormat::V1, FORMAT_VERSION) | (BundleFormat::V2, FORMAT_VERSION_V2) => {}
+        (BundleFormat::V2, FORMAT_VERSION) => {
+            return Err(invalid(
+                "the bundle is zstd-compressed (format 2), but its index declares format 1",
+            ));
+        }
+        (BundleFormat::V1, FORMAT_VERSION_V2) => {
+            return Err(invalid(
+                "the bundle is uncompressed (format 1), but its index declares format 2",
+            ));
+        }
+        (_, other) => {
+            return Err(invalid(format!(
+                "it uses format {other}, but this omnirt reads formats {FORMAT_VERSION} and {FORMAT_VERSION_V2}"
+            )));
+        }
+    }
+
+    let mut expected = BTreeMap::new();
+    let mut total_declared: u64 = 0;
+    for entry in index.files {
+        total_declared = total_declared
+            .checked_add(entry.size)
+            .ok_or_else(|| invalid("declared file sizes overflow the bundle limit"))?;
+        if total_declared > max_bundle_bytes {
+            return Err(invalid(format!(
+                "declared files total {total_declared} bytes, which exceeds the {max_bundle_bytes}-byte bundle limit"
+            )));
+        }
+        let path = entry.path.clone();
+        if expected.insert(path.clone(), entry).is_some() {
+            return Err(invalid(format!(
+                "`{path}` appears more than once in {INDEX_PATH}"
+            )));
+        }
+    }
+
+    let mut signature = None;
+    let mut files = BTreeMap::new();
+    let mut running_total: u64 = 0;
+    for (idx, entry) in entries.enumerate() {
+        let mut entry = entry.map_err(invalid)?;
+        let path = entry_path(&entry)?;
+        if path == SIGNATURE_PATH {
+            if idx != 0 || signature.is_some() {
+                return Err(invalid(format!(
+                    "{SIGNATURE_PATH} must appear at most once, right after {INDEX_PATH}"
+                )));
+            }
+            let max_sig_bytes = MAX_SIGNATURE_BYTES.min(max_decompressed_bytes);
+            let data = read_entry_bounded(&mut entry, max_sig_bytes, SIGNATURE_PATH)?;
+            let sig = BundleSignature::from_json_bytes(&data)?;
+            signature = Some(sig);
+            continue;
+        }
+        // Removing it means a second copy of the same path is refused too.
+        let listed = expected.remove(&path).ok_or_else(|| {
+            invalid(format!(
+                "`{path}` is not listed in the index, or appears twice"
+            ))
+        })?;
+        let remaining = max_bundle_bytes.saturating_sub(running_total);
+        let data = read_entry_bounded(&mut entry, remaining, &path)?;
+        running_total += data.len() as u64;
+        if data.len() as u64 != listed.size
+            || blake3::hash(&data).to_hex().as_str() != listed.blake3
+        {
+            return Err(BundleError::HashMismatch(path));
+        }
+        files.insert(path, data);
+    }
+    if let Some(path) = expected.keys().next() {
+        return Err(invalid(format!(
+            "`{path}` is listed in the index but missing"
+        )));
+    }
+    // Checks the paths, the total size and the manifest.
+    let mut bundle = Bundle::from_files_with_limit(files, max_bundle_bytes)?;
+    bundle.format = Some(container_format);
+    if let Some(sig) = &signature {
+        sig.verify(bundle.digest())?;
+    }
+    bundle.signature = signature;
+    Ok(bundle)
+}
+
+fn encode_zstd(tar_bytes: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level)?;
+    encoder.set_pledged_src_size(Some(tar_bytes.len() as u64))?;
+    encoder.write_all(tar_bytes)?;
+    encoder.finish()
 }
 
 /// Appends a file with a header that doesn't depend on who packed it, or when.
@@ -811,6 +1071,246 @@ mod tests {
             error.contains("nested/link") && error.contains("links"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn format_2_is_smaller_deterministic_and_round_trips() {
+        let mut files = bundle().files().clone();
+        files.insert("hello.wasm".to_owned(), vec![0u8; 64 * 1024]);
+        let original = Bundle::from_files(files).unwrap();
+        assert_eq!(original.format(), None);
+
+        let v1_bytes = original.to_bytes();
+        let v2_bytes = original.to_bytes_with_format(BundleFormat::V2);
+        let v2_bytes_again = original.to_bytes_with_format(BundleFormat::V2);
+
+        assert_eq!(&v2_bytes[..4], &ZSTD_MAGIC);
+        assert_eq!(v2_bytes, v2_bytes_again, "format 2 must be deterministic");
+        assert!(
+            v2_bytes.len() < v1_bytes.len(),
+            "format 2 ({}) should be smaller than format 1 ({})",
+            v2_bytes.len(),
+            v1_bytes.len()
+        );
+
+        let read_v1 = Bundle::read(v1_bytes.as_slice()).unwrap();
+        let read_v2 = Bundle::read(v2_bytes.as_slice()).unwrap();
+        assert_eq!(read_v1.format(), Some(BundleFormat::V1));
+        assert_eq!(read_v2.format(), Some(BundleFormat::V2));
+        assert_eq!(read_v2.files(), original.files());
+        assert_eq!(read_v2.digest(), original.digest());
+        assert_eq!(read_v1.digest(), read_v2.digest());
+    }
+
+    #[test]
+    fn digest_matches_across_formats_and_compression_levels() {
+        let mut files = bundle().files().clone();
+        files.insert("hello.wasm".to_owned(), b"\0asm\x01\0\0\0".repeat(1024));
+        let original = Bundle::from_files(files).unwrap();
+        let known_v1_digest = original.digest();
+
+        let v1_bytes = original.to_bytes_with_format(BundleFormat::V1);
+        assert_eq!(
+            Bundle::read(v1_bytes.as_slice()).unwrap().digest(),
+            known_v1_digest
+        );
+
+        let v2_tar = original.to_tar_bytes(BundleFormat::V2);
+        for level in [1, 3, 10] {
+            let compressed = encode_zstd(&v2_tar, level).unwrap();
+            let parsed = Bundle::read(compressed.as_slice()).unwrap();
+            assert_eq!(parsed.format(), Some(BundleFormat::V2));
+            assert_eq!(
+                parsed.digest(),
+                known_v1_digest,
+                "digest changed at zstd level {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_format_2_bundle_verifies_and_preserves_format_and_digest() {
+        let key = SigningKey::generate();
+        let unsigned = bundle();
+        let signed = unsigned.sign(&key);
+
+        let bytes = signed.to_bytes_with_format(BundleFormat::V2);
+        assert_eq!(&bytes[..4], &ZSTD_MAGIC);
+
+        let read = Bundle::read(bytes.as_slice()).unwrap();
+        assert_eq!(read.format(), Some(BundleFormat::V2));
+        assert_eq!(read.digest(), unsigned.digest());
+        assert_eq!(read.signer(), Some(key.public_key()));
+        assert_eq!(read.files(), unsigned.files());
+    }
+
+    #[test]
+    fn refuses_container_and_index_format_mismatches() {
+        let original = bundle();
+
+        // zstd container carrying a format 1 index
+        let v1_tar = original.to_tar_bytes(BundleFormat::V1);
+        let compressed_v1 = encode_zstd(&v1_tar, ZSTD_LEVEL).unwrap();
+        let err = Bundle::read(compressed_v1.as_slice())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("format 2") && err.contains("format 1"),
+            "{err}"
+        );
+
+        // uncompressed tar carrying a format 2 index
+        let v2_tar = original.to_tar_bytes(BundleFormat::V2);
+        let err = Bundle::read(v2_tar.as_slice()).unwrap_err().to_string();
+        assert!(
+            err.contains("format 1") && err.contains("format 2"),
+            "{err}"
+        );
+
+        // unsupported format 3
+        let index_v3 = br#"{"format":3,"files":[]}"#;
+        let v3_tar = raw_tar(&[(INDEX_PATH, index_v3.as_slice())]);
+        let err = Bundle::read(v3_tar.as_slice()).unwrap_err().to_string();
+        assert!(err.contains("format 3"), "{err}");
+    }
+
+    #[test]
+    fn refuses_zip_bomb_and_oversized_declared_totals_quickly() {
+        // 1. Decompressed stream exceeds bounded reader limit.
+        let mut files = bundle().files().clone();
+        files.insert("hello.wasm".to_owned(), vec![0u8; 2 * 1024 * 1024]);
+        let huge = Bundle::from_files(files).unwrap();
+        let bomb = huge.to_bytes_with_format(BundleFormat::V2);
+        assert!(
+            bomb.len() < 8 * 1024,
+            "bomb should compress small: {}",
+            bomb.len()
+        );
+
+        let err = Bundle::read_with_limits(bomb.as_slice(), 4 * 1024, 8 * 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds") || err.contains("limit"),
+            "unexpected zip-bomb error: {err}"
+        );
+
+        // 2. Small valid index, followed by enough small entries to exceed max_decompressed_bytes
+        //    so BoundedReader aborts streaming decompression before unpacking everything.
+        let small_index = serde_json::to_vec(&Index {
+            format: FORMAT_VERSION_V2,
+            files: vec![],
+        })
+        .unwrap();
+        let mut bomb_builder = tar::Builder::new(Vec::new());
+        let mut idx_header = tar::Header::new_ustar();
+        idx_header.set_path(INDEX_PATH).unwrap();
+        idx_header.set_size(small_index.len() as u64);
+        idx_header.set_entry_type(tar::EntryType::Regular);
+        idx_header.set_cksum();
+        bomb_builder
+            .append(&idx_header, small_index.as_slice())
+            .unwrap();
+        let payload = vec![b'A'; 4096];
+        for i in 0..32 {
+            let mut h = tar::Header::new_ustar();
+            h.set_path(format!("f{i}.bin")).unwrap();
+            h.set_size(payload.len() as u64);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            bomb_builder.append(&h, payload.as_slice()).unwrap();
+        }
+        let compressed_stream_bomb =
+            encode_zstd(&bomb_builder.into_inner().unwrap(), ZSTD_LEVEL).unwrap();
+        let err = Bundle::read_with_limits(compressed_stream_bomb.as_slice(), 4 * 1024, 8 * 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds the 8192-byte limit") || err.contains("not listed"),
+            "unexpected stream-bomb error: {err}"
+        );
+
+        // 2b. Verify BoundedReader stops immediately past its byte cap on a raw zstd bomb.
+        let raw_bomb = encode_zstd(&vec![0u8; 2 * 1024 * 1024], ZSTD_LEVEL).unwrap();
+        assert!(raw_bomb.len() < 4 * 1024);
+        let decoder = zstd::stream::read::Decoder::new(raw_bomb.as_slice()).unwrap();
+        let mut bounded = BoundedReader::new(decoder, 8 * 1024);
+        let mut sink = Vec::new();
+        let err = bounded.read_to_end(&mut sink).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds the 8192-byte limit"),
+            "{err}"
+        );
+        assert_eq!(sink.len(), 8 * 1024);
+
+        // 3. Upfront declared total exceeds max_bundle_bytes before unpacking files.
+        let over_declared = serde_json::to_vec(&Index {
+            format: FORMAT_VERSION_V2,
+            files: vec![IndexEntry {
+                path: "hello.wasm".to_owned(),
+                size: MAX_BUNDLE_BYTES + 1,
+                blake3: blake3::hash(b"").to_hex().to_string(),
+            }],
+        })
+        .unwrap();
+        let over_tar = encode_zstd(
+            &raw_tar(&[(INDEX_PATH, over_declared.as_slice())]),
+            ZSTD_LEVEL,
+        )
+        .unwrap();
+        let err = Bundle::read(over_tar.as_slice()).unwrap_err().to_string();
+        assert!(err.contains("declared files total"), "{err}");
+
+        // 4. Oversized index rejected before full read.
+        let big_index_tar = encode_zstd(
+            &raw_tar(&[(
+                INDEX_PATH,
+                vec![b' '; (MAX_INDEX_BYTES + 1024) as usize].as_slice(),
+            )]),
+            ZSTD_LEVEL,
+        )
+        .unwrap();
+        let err = Bundle::read(big_index_tar.as_slice())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(INDEX_PATH) && err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn refuses_duplicate_paths_in_index() {
+        let index = serde_json::to_vec(&Index {
+            format: FORMAT_VERSION,
+            files: vec![
+                IndexEntry {
+                    path: "hello.wasm".to_owned(),
+                    size: WASM.len() as u64,
+                    blake3: blake3::hash(WASM).to_hex().to_string(),
+                },
+                IndexEntry {
+                    path: "hello.wasm".to_owned(),
+                    size: WASM.len() as u64,
+                    blake3: blake3::hash(WASM).to_hex().to_string(),
+                },
+            ],
+        })
+        .unwrap();
+        let tar = raw_tar(&[(INDEX_PATH, index.as_slice())]);
+        let err = Bundle::read(tar.as_slice()).unwrap_err().to_string();
+        assert!(
+            err.contains("hello.wasm") && err.contains("more than once"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parses_bundle_format_values() {
+        assert_eq!("1".parse::<BundleFormat>().unwrap(), BundleFormat::V1);
+        assert_eq!("2".parse::<BundleFormat>().unwrap(), BundleFormat::V2);
+        assert_eq!(BundleFormat::try_from(1).unwrap(), BundleFormat::V1);
+        assert_eq!(BundleFormat::try_from(2).unwrap(), BundleFormat::V2);
+        assert!("3".parse::<BundleFormat>().is_err());
+        assert!(BundleFormat::try_from(99).is_err());
     }
 
     #[cfg(unix)]

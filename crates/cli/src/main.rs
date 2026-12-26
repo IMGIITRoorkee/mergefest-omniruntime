@@ -404,7 +404,11 @@ fn sign(bundle_path: &Path, key_path: &Path, output: Option<PathBuf>) -> Result<
         let mut tmp = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("couldn't create temporary file in {}", parent.display()))
             .map_err(|err| (Failure::Other, err))?;
-        std::io::Write::write_all(&mut tmp, &signed.to_bytes_with_format(format))
+        let bytes = signed
+            .to_bytes_with_format(format)
+            .with_context(|| format!("couldn't encode signed bundle for {}", dest.display()))
+            .map_err(|err| (Failure::Other, err))?;
+        std::io::Write::write_all(&mut tmp, &bytes)
             .with_context(|| format!("couldn't write signed bundle to {}", dest.display()))
             .map_err(|err| (Failure::Other, err))?;
         tmp.as_file()

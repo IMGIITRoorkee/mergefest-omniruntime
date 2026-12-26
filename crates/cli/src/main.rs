@@ -139,16 +139,16 @@ type Result<T> = std::result::Result<T, (Failure, anyhow::Error)>;
 
 fn failure(kind: Failure, err: anyhow::Error, json: bool) -> ExitCode {
     let code = kind as u8;
-    if json {
-        // Some wrappers already include their source in their Display text.
-        let mut message = err.to_string();
-        for cause in err.chain().skip(1) {
-            let detail = cause.to_string();
-            if !message.ends_with(&detail) {
-                message.push_str(": ");
-                message.push_str(&detail);
-            }
+
+    let mut message = err.to_string();
+    for cause in err.chain().skip(1) {
+        let detail = cause.to_string();
+        if !message.ends_with(&detail) {
+            message.push_str(": ");
+            message.push_str(&detail);
         }
+    }
+    if json {
         let result = json!({
             "ok": false,
             "exit_code": code,
@@ -157,8 +157,9 @@ fn failure(kind: Failure, err: anyhow::Error, json: bool) -> ExitCode {
         });
         println!("{result}");
     } else {
-        eprintln!("error: {err:#}");
+        eprintln!("error: {message}");
     }
+
     ExitCode::from(code)
 }
 

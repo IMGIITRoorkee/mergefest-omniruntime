@@ -446,6 +446,32 @@ fn run_distinguishes_limits_crashes_and_host_errors() {
     }
 }
 
+#[test]
+fn run_error_messages_do_not_repeat_their_causes() {
+    let dir = tempfile::tempdir().unwrap();
+
+    for (name, fixture, limits, repeated_text) in [
+        ("fuel", "spin", "fuel = 1000", "fuel limit exceeded"),
+        (
+            "memory",
+            "memory-hog",
+            "memory_mb = 1",
+            "memory limit exceeded",
+        ),
+    ] {
+        make_app(dir.path(), name, fixture, &format!("[limits]\n{limits}"));
+
+        let output = omnirt(dir.path(), &["run", name]);
+        let message = stderr(&output);
+
+        assert_eq!(
+            message.matches(repeated_text).count(),
+            1,
+            "{name} error message was repeated: {message}"
+        );
+    }
+}
+
 /// Parse the entire stream so extra lines or a second JSON object fail the test.
 fn json_result(dir: &Path, args: &[&str], code: i32) -> (serde_json::Value, String) {
     let output = omnirt(dir, args);

@@ -134,7 +134,7 @@ flowchart LR
 | [`cli`](crates/cli) | The `omnirt` command |
 | [`guest`](crates/guest) | Used by apps, not by omnirt: Rust wrappers for the host functions |
 
-[docs/architecture.md](docs/architecture.md) explains how they work together, and [docs/security-model.md](docs/security-model.md) says what the sandbox does and doesn't protect against.
+[docs/architecture.md](docs/architecture.md) explains how they work together, [docs/security-model.md](docs/security-model.md) says what the sandbox does and doesn't protect against, and [docs/troubleshooting.md](docs/troubleshooting.md) lists common error messages and how to fix them.
 
 ## Omniport
 

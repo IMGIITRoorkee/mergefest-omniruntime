@@ -59,7 +59,7 @@ crash during a write leaves a complete snapshot.
 - **omnirt doesn't know who anyone is.** The person in a run is whatever the host says. `omnirt run --person` and `--as` are for testing, and anyone can write any name in a person file. Checking identity is Omniport's job.
 - **An app granted the clock knows when it runs.** It can behave differently on a certain date, so a test run today doesn't show what it does tomorrow. With storage as well, it can record when each run happened, and so when a person uses it. It can also see if the host's clock is wrong.
 - **The clock isn't the only way to measure time.** `clock_now` can't time anything within a run, but an app that also has storage can compare runs to the nearest second, and whoever sees its log can time the lines.
-- **Signatures are only required when `--trusted-key` is given.** `omnirt run` accepts unsigned bundles unless `--trusted-key` is passed; managing and distributing trusted public keys is up to the host. main
+- **Signatures are only required when `--trusted-key` is given.** `omnirt run` accepts unsigned bundles unless `--trusted-key` is passed; managing and distributing trusted public keys is up to the host.
 - **An app is known by its name.** Two apps with the same name share storage.
 - **Fuel doesn't measure how long a host function takes.** Each call has a [set cost](application-format.md#what-each-call-costs-in-fuel), so on a slow disk the time limit may stop the app first.
 - **The time limit is checked every 10 ms**, so a run may go slightly over.

@@ -117,5 +117,5 @@ fn a_call_the_app_cannot_pay_for_does_nothing() {
         matches!(err, RunError::Limit(LimitExceeded::Fuel { .. })),
         "{err}"
     );
-    assert_eq!(storage.for_app("costs").unwrap().get(b"k"), None);
+    assert_eq!(storage.for_app("costs", 1024).unwrap().get(b"k"), None);
 }

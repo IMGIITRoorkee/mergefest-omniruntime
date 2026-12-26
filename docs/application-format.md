@@ -99,7 +99,7 @@ Host functions use up the app's `limits.fuel` too, in core modules and component
 | `storage_set` or `storage_delete`, on top of the above | 5,000,000 |
 | Each byte of keys and values the app has stored when it calls `storage_set` or `storage_delete` | 40 |
 
-For example, `storage_set` with a 4-byte key and a 1-byte value costs 5,000,510 in an app that has stored nothing yet, and about 47 million once it has stored 1 MiB. Changing storage costs this much because every change saves everything the app has stored to disk again. With the default fuel, an app can change a small amount of storage about 200 times in one run, so keep related values under one key and save once at the end.
+For example, `storage_set` with a 4-byte key and a 1-byte value costs 5,000,510 in an app that has stored nothing yet, and about 47 million once it has stored 1 MiB. Changing storage costs this much because every change saves everything the app has stored to disk again. With the default fuel, an app can change a small amount of storage about 200 times in one run, so keep related values under one key and save once at the end. An app that stores close to the 16 MiB maximum pays about 676 million for each change, so it may need a higher `limits.fuel`.
 
 The costs were chosen so that an app with the default limits runs out of fuel before it runs out of time. They are the same whether the storage is in memory or on disk, and whether or not a call changes anything: a missing key or a full quota doesn't make it cheaper. `storage_get` and `data_point_get` pay for the whole value even if it doesn't fit the buffer.
 

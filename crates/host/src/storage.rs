@@ -16,8 +16,9 @@ use disk::DiskApp;
 /// The longest key, in bytes.
 pub const MAX_KEY_BYTES: usize = 256;
 
-/// The most one app may store, in bytes of keys and values together.
-pub const MAX_APP_BYTES: usize = 1024 * 1024;
+/// The most any app may be allowed to store, in bytes of keys and values together. Data on
+/// disk is read up to this size, so that an app can still open it after its limit is lowered.
+pub const MAX_APP_BYTES: usize = omnirt_manifest::MAX_STORAGE_KB as usize * 1024;
 
 type Entries = HashMap<Vec<u8>, Vec<u8>>;
 type MemoryApps = Arc<Mutex<HashMap<String, Entries>>>;
@@ -56,7 +57,12 @@ impl Storage {
 
     /// Open one app's storage. With disk storage, the handle and its clones
     /// hold the app's exclusive file lock.
-    pub fn for_app(&self, app: &str) -> Result<AppStorage, StorageError> {
+    ///
+    /// The app may store up to `max_bytes` of keys and values together, and never more than
+    /// [`MAX_APP_BYTES`]. The limit is checked when the app writes. An app that already stores
+    /// more, because its limit was lowered, keeps its data and can read and delete it, but
+    /// can't write until the write leaves it within the limit.
+    pub fn for_app(&self, app: &str, max_bytes: usize) -> Result<AppStorage, StorageError> {
         let backend = match &self.backend {
             StorageBackend::Memory(apps) => AppBackend::Memory {
                 apps: apps.clone(),
@@ -66,7 +72,10 @@ impl Storage {
                 AppBackend::Disk(Arc::new(Mutex::new(DiskApp::open(root, app)?)))
             }
         };
-        Ok(AppStorage { backend })
+        Ok(AppStorage {
+            backend,
+            max_bytes: max_bytes.min(MAX_APP_BYTES),
+        })
     }
 }
 
@@ -76,8 +85,8 @@ pub enum StorageError {
     /// The key is empty or longer than [`MAX_KEY_BYTES`].
     #[error("keys must be 1 to {MAX_KEY_BYTES} bytes")]
     InvalidKey,
-    /// The write would take the app over [`MAX_APP_BYTES`].
-    #[error("the app would be storing more than {MAX_APP_BYTES} bytes")]
+    /// The write would leave the app storing more than its limit.
+    #[error("the app would be storing more than `limits.storage_kb` allows")]
     QuotaExceeded,
     /// The app's name cannot be used as a directory name.
     #[error("{0}")]
@@ -94,6 +103,7 @@ pub enum StorageError {
 #[derive(Clone, Debug)]
 pub struct AppStorage {
     backend: AppBackend,
+    max_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -145,7 +155,7 @@ impl AppStorage {
                 .filter(|(k, _)| k.as_slice() != key)
                 .map(|(k, v)| k.len() + v.len())
                 .sum();
-            if (used + key.len()).saturating_add(value.len()) > MAX_APP_BYTES {
+            if (used + key.len()).saturating_add(value.len()) > self.max_bytes {
                 return Err(StorageError::QuotaExceeded);
             }
             entries.insert(key.to_vec(), value.to_vec());
@@ -186,9 +196,9 @@ mod tests {
 
     #[test]
     fn delete_frees_the_key_and_value_quota() {
-        let store = Storage::new().for_app("notes").unwrap();
+        let store = Storage::new().for_app("notes", 1024).unwrap();
         let key = [0xff; MAX_KEY_BYTES];
-        let value = vec![0; MAX_APP_BYTES - key.len()];
+        let value = vec![0; 1024 - key.len()];
         store.set(&key, &value).unwrap();
         assert_eq!(store.set(b"x", b""), Err(StorageError::QuotaExceeded));
 
@@ -198,23 +208,79 @@ mod tests {
     }
 
     #[test]
+    fn lowering_the_limit_keeps_the_data_and_refuses_writes_until_it_fits() {
+        let storage = Storage::new();
+        let before = storage.for_app("notes", 2048).unwrap();
+        before.set(b"a", &[1; 1000]).unwrap();
+        before.set(b"b", &[2; 1000]).unwrap();
+
+        let after = storage.for_app("notes", 1024).unwrap();
+        assert_eq!(after.get(b"a"), Some(vec![1; 1000]));
+        assert_eq!(after.set(b"c", b""), Err(StorageError::QuotaExceeded));
+        // Smaller than what it replaces, but still over the limit with `b`.
+        assert_eq!(after.set(b"a", &[1; 500]), Err(StorageError::QuotaExceeded));
+        assert_eq!(after.get(b"a"), Some(vec![1; 1000]));
+
+        assert_eq!(after.delete(b"b"), Ok(true));
+        after.set(b"c", b"").unwrap();
+    }
+
+    #[test]
+    fn lowering_the_limit_keeps_the_data_on_disk() {
+        const MIB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::on_disk(dir.path());
+        let value = vec![0xff; MIB];
+        {
+            let before = storage.for_app("notes", 3 * MIB).unwrap();
+            before.set(b"a", &value).unwrap();
+            before.set(b"b", &value).unwrap();
+        }
+        {
+            let after = storage.for_app("notes", 1024).unwrap();
+            assert_eq!(after.get(b"a").as_ref(), Some(&value));
+            assert_eq!(after.set(b"c", b""), Err(StorageError::QuotaExceeded));
+            assert_eq!(after.delete(b"a"), Ok(true));
+            assert_eq!(after.delete(b"b"), Ok(true));
+            after.set(b"c", b"").unwrap();
+        }
+        let store = storage.for_app("notes", 1024).unwrap();
+        assert_eq!(store.get(b"a"), None);
+        assert_eq!(store.get(b"c"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn no_app_may_store_more_than_the_largest_limit() {
+        for storage in [
+            Storage::new(),
+            Storage::on_disk(tempfile::tempdir().unwrap().path()),
+        ] {
+            let store = storage.for_app("notes", usize::MAX).unwrap();
+            assert_eq!(
+                store.set(b"a", &vec![0; MAX_APP_BYTES]),
+                Err(StorageError::QuotaExceeded)
+            );
+        }
+    }
+
+    #[test]
     fn disk_storage_reopens_binary_data_and_persists_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let key = b"../\0\xff";
-        let value = vec![0xff; MAX_APP_BYTES - key.len()];
+        let value = vec![0xff; 1024 - key.len()];
         {
-            let store = Storage::on_disk(dir.path()).for_app("notes").unwrap();
+            let store = Storage::on_disk(dir.path()).for_app("notes", 1024).unwrap();
             store.set(key, &value).unwrap();
             assert_eq!(store.set(b"extra", b""), Err(StorageError::QuotaExceeded));
         }
         assert!(dir.path().join("notes/shared/storage.json").is_file());
         {
-            let store = Storage::on_disk(dir.path()).for_app("notes").unwrap();
+            let store = Storage::on_disk(dir.path()).for_app("notes", 1024).unwrap();
             assert_eq!(store.get(key).as_deref(), Some(value.as_slice()));
             assert_eq!(store.delete(key), Ok(true));
             store.set(b"empty", b"").unwrap();
         }
-        let store = Storage::on_disk(dir.path()).for_app("notes").unwrap();
+        let store = Storage::on_disk(dir.path()).for_app("notes", 1024).unwrap();
         assert_eq!(store.get(key), None);
         assert_eq!(store.get(b"empty"), Some(Vec::new()));
     }
@@ -225,14 +291,14 @@ mod tests {
         let storage = Storage::on_disk(dir.path());
         for name in ["../notes", "notes/other", "notes\\other", "Notes"] {
             assert!(matches!(
-                storage.for_app(name),
+                storage.for_app(name, 1024),
                 Err(StorageError::InvalidAppName(_))
             ));
         }
         let file = dir.path().join("notes");
         std::fs::write(&file, b"existing file").unwrap();
         assert!(matches!(
-            storage.for_app("notes"),
+            storage.for_app("notes", 1024),
             Err(StorageError::Disk(_))
         ));
         assert_eq!(std::fs::read(file).unwrap(), b"existing file");
@@ -247,7 +313,7 @@ mod tests {
         let partial = b"[[[1],[";
         std::fs::write(&file, partial).unwrap();
         assert!(matches!(
-            Storage::on_disk(dir.path()).for_app("notes"),
+            Storage::on_disk(dir.path()).for_app("notes", 1024),
             Err(StorageError::Disk(_))
         ));
         assert_eq!(std::fs::read(file).unwrap(), partial);
@@ -260,7 +326,7 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(other.path(), dir.path().join("notes")).unwrap();
         assert!(matches!(
-            Storage::on_disk(dir.path()).for_app("notes"),
+            Storage::on_disk(dir.path()).for_app("notes", 1024),
             Err(StorageError::Disk(_))
         ));
         assert!(!other.path().join("shared").exists());

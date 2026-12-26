@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Apps with the `storage` capability can now delete keys with `omnirt.storage_delete` or the Rust wrapper `omnirt_guest::storage::delete`.
+- `limits.storage_kb` in `app.toml` sets how much an app may store, from 1 KiB to 16 MiB. The default is still 1 MiB.
 - Components can now delete storage keys, and read the time if they have the `clock` capability.
 - Calls to host functions use up fuel: a fixed cost, plus a cost for each byte. Saving to storage costs the most, about 5 million each time.
 - `omnirt new` pins `omnirt-guest` to the release that matches the installed `omnirt`, so new apps no longer follow the default branch.

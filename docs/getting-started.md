@@ -156,3 +156,4 @@ use `echo $?` immediately after the command.
 - [application-format.md](application-format.md): everything about `app.toml`, bundles and host functions.
 - [capability-system.md](capability-system.md): how permissions and data points work.
 - [security-model.md](security-model.md): what the sandbox does and doesn't protect.
+- [troubleshooting.md](troubleshooting.md): common `omnirt` errors, why they happen, and how to fix them.

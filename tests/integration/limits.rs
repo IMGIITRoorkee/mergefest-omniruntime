@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use omnirt_host::Storage;
 use omnirt_runtime::{LimitExceeded, RunError};
 
-use crate::support::{Logs, bundle, load};
+use crate::support::{Logs, bundle, load, storage};
 
 fn run(fixture: &str, limits: &str) -> RunError {
     let app = load(&bundle(fixture, &format!("[limits]\n{limits}\n"))).unwrap();
@@ -44,6 +44,21 @@ fn memory_stops_at_the_limit() {
         matches!(err, RunError::Limit(LimitExceeded::Memory { limit, .. }) if limit == 2 * 1024 * 1024),
         "{err}"
     );
+}
+
+#[test]
+fn storage_stops_at_the_limit_from_app_toml() {
+    let run = |limits: &str| {
+        let extra = format!("{limits}[capabilities]\nstorage = true\n");
+        let app = load(&bundle("storage-limit", &extra)).unwrap();
+        let logs = Logs::default();
+        app.run(logs.options(storage(), &Storage::new())).unwrap();
+        logs.lines()
+    };
+    assert_eq!(run("[limits]\nstorage_kb = 1\n"), ["stored", "refused"]);
+    assert_eq!(run("[limits]\nstorage_kb = 2\n"), ["stored", "stored"]);
+    // Without a limit in app.toml, the app gets the default.
+    assert_eq!(run(""), ["stored", "stored"]);
 }
 
 #[test]

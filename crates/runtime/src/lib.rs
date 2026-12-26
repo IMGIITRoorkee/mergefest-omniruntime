@@ -281,9 +281,14 @@ impl App {
     /// Runs the app once, in a new instance.
     pub fn run(&self, options: RunOptions) -> Result<RunReport, RunError> {
         let granted = Grants::new(&self.manifest.capabilities, &options.allowed);
+        let max_storage_bytes = self.manifest.limits.storage_kb as usize * 1024;
         let storage = granted
             .allows(Capability::Storage)
-            .then(|| options.storage.for_app(&self.manifest.name))
+            .then(|| {
+                options
+                    .storage
+                    .for_app(&self.manifest.name, max_storage_bytes)
+            })
             .transpose()
             .map_err(HostError::from)?;
         let limits = self.limits();

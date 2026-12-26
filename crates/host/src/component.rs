@@ -142,7 +142,7 @@ mod tests {
         let requested = [Capability::Storage, Capability::PersonFullName].into();
         let mut host = HostState::new(
             Grants::new(&requested, &Default::default()),
-            Some(Storage::new().for_app("sample").unwrap()),
+            Some(Storage::new().for_app("sample", 1024).unwrap()),
             Default::default(),
             Arc::new(|_| {}),
             Arc::new(std::time::SystemTime::now),
@@ -167,7 +167,7 @@ mod tests {
             Err(storage::StorageError::InvalidKey)
         ));
         assert!(matches!(
-            storage::Host::set(&mut host, vec![1], vec![0; crate::storage::MAX_APP_BYTES]).unwrap(),
+            storage::Host::set(&mut host, vec![1], vec![0; 1024]).unwrap(),
             Err(storage::StorageError::QuotaExceeded)
         ));
         storage::Host::set(&mut host, vec![255], vec![0, 255])
@@ -198,7 +198,9 @@ mod tests {
     #[test]
     fn component_reports_disk_write_failure_as_host_error() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Storage::on_disk(dir.path()).for_app("sample").unwrap();
+        let app = Storage::on_disk(dir.path())
+            .for_app("sample", 1024)
+            .unwrap();
         // A directory at the snapshot path makes replacement fail.
         std::fs::create_dir(dir.path().join("sample/shared/storage.json")).unwrap();
         let requested = [Capability::Storage].into();

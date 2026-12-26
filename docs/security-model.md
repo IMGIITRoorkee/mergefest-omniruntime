@@ -27,7 +27,7 @@ or processes.
 | Using all the memory | One memory per module. All modules in a component share one `memory_mb` budget | `runtime` |
 | Endless loops | One fuel budget and epoch deadline per store, including component instantiation and calls to host functions | `runtime` |
 | Flooding the log | 1 MiB of log output per run | `host` |
-| Storing too much data | 1 MiB of keys and values per app, in memory or on disk | `host` |
+| Storing too much data | `storage_kb` of keys and values per app, in memory or on disk: 1 MiB by default, 16 MiB at most | `host` |
 | Reading another app's storage | The handle is bound to a validated app name, and keys are bytes inside the data file | `host` |
 | Keeping guest memory between runs | A new instance every run | `runtime` |
 | A changed bundle | A BLAKE3 hash of every file, checked before use | `bundle` |

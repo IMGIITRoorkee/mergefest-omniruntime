@@ -25,7 +25,7 @@ or processes.
 | Timing other programs with the clock | The time is in whole seconds, and stays the same for the whole run | `host` |
 | Passing bad pointers to the host | Core calls check pointer ranges. Wasmtime lifts component values through the canonical ABI | `host` |
 | Using all the memory | One memory per module. All modules in a component share one `memory_mb` budget | `runtime` |
-| Endless loops | One fuel budget and epoch deadline per store, including component instantiation | `runtime` |
+| Endless loops | One fuel budget and epoch deadline per store, including component instantiation and calls to host functions | `runtime` |
 | Flooding the log | 1 MiB of log output per run | `host` |
 | Storing too much data | 1 MiB of keys and values per app, in memory or on disk | `host` |
 | Reading another app's storage | The handle is bound to a validated app name, and keys are bytes inside the data file | `host` |
@@ -61,7 +61,7 @@ crash during a write leaves a complete snapshot.
 - **The clock isn't the only way to measure time.** `clock_now` can't time anything within a run, but an app that also has storage can compare runs to the nearest second, and whoever sees its log can time the lines.
 - **Signatures are only required when `--trusted-key` is given.** `omnirt run` accepts unsigned bundles unless `--trusted-key` is passed; managing and distributing trusted public keys is up to the host. main
 - **An app is known by its name.** Two apps with the same name share storage.
-- **Fuel doesn't count time inside host functions.** The time limit still applies.
+- **Fuel doesn't measure how long a host function takes.** Each call has a [set cost](application-format.md#what-each-call-costs-in-fuel), so on a slow disk the time limit may stop the app first.
 - **The time limit is checked every 10 ms**, so a run may go slightly over.
 - **Only successful runs report memory use.** The summary's peak memory is the memory the app reserved (the size of its memory), not what it touched. A run that stops for a memory limit says how much the app asked for; one that stops for fuel, time or a crash says nothing about memory.
 - **Limits are per run.** Nothing limits how many runs a host starts at once.

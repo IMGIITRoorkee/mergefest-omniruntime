@@ -913,6 +913,7 @@ dependencies = [
  "omnirt-bundle",
  "omnirt-host",
  "omnirt-manifest",
+ "tempfile",
  "thiserror",
  "wasmtime",
  "wat",

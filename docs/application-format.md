@@ -87,6 +87,21 @@ All come from the import module `omnirt`. Every parameter and result is an `i32`
 
 These stop the app instead of returning a code: a pointer outside its memory, log text that isn't UTF-8, logging too much, calling a function without the capability it needs, or asking `data_point_get` for a data point omnirt doesn't support. See [capability-system.md](capability-system.md).
 
+### What each call costs in fuel
+
+Host functions use up the app's `limits.fuel` too, in core modules and components alike. A call that costs more than what's left stops the app with the usual fuel error and does nothing.
+
+| Work | Fuel |
+| --- | --- |
+| Any call | 500 |
+| Each byte copied: keys, values, log text, data point names and values | 2 |
+| `storage_set` or `storage_delete`, on top of the above | 5,000,000 |
+| Each byte of keys and values the app has stored when it calls `storage_set` or `storage_delete` | 40 |
+
+For example, `storage_set` with a 4-byte key and a 1-byte value costs 5,000,510 in an app that has stored nothing yet, and about 47 million once it has stored 1 MiB. Changing storage costs this much because every change saves everything the app has stored to disk again. With the default fuel, an app can change a small amount of storage about 200 times in one run, so keep related values under one key and save once at the end.
+
+The costs were chosen so that an app with the default limits runs out of fuel before it runs out of time. They are the same whether the storage is in memory or on disk, and whether or not a call changes anything: a missing key or a full quota doesn't make it cheaper. `storage_get` and `data_point_get` pay for the whole value even if it doesn't fit the buffer.
+
 In Rust, [`omnirt-guest`](../crates/guest) wraps all of this. `omnirt_guest::storage::delete(key)` returns `Ok(true)` for a deletion, `Ok(false)` for a missing key and `Err(StorageError::InvalidKey)` for an invalid key. Deleting a key frees the space used by both the key and its value. A subsequent `storage_get` returns `-1` until the key is set again.
 
 ## Bundles (format 1)

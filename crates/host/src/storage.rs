@@ -115,12 +115,24 @@ fn check_key(key: &[u8]) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn used_bytes(entries: &Entries) -> usize {
+    entries.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
 impl AppStorage {
     /// The value of `key`, if it is set.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         match &self.backend {
             AppBackend::Memory { apps, app } => lock(apps).get(app)?.get(key).cloned(),
             AppBackend::Disk(disk) => lock(disk).entries.get(key).cloned(),
+        }
+    }
+
+    /// How much the app is storing, in bytes of keys and values together.
+    pub fn used_bytes(&self) -> usize {
+        match &self.backend {
+            AppBackend::Memory { apps, app } => lock(apps).get(app).map_or(0, used_bytes),
+            AppBackend::Disk(disk) => used_bytes(&lock(disk).entries),
         }
     }
 

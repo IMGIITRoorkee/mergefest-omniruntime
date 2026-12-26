@@ -1,5 +1,7 @@
 //! Synchronous component bindings for the same host state used by core modules.
-use super::{HostError, HostState, StorageError, storage as app_storage};
+use super::{HostError, HostState, StorageError, fuel, storage as app_storage};
+use wasmtime::StoreContextMut;
+use wasmtime::component::Linker;
 
 wasmtime::component::bindgen!({
     path: "../../wit",
@@ -8,6 +10,77 @@ wasmtime::component::bindgen!({
 });
 
 use omnirt::app::{clock, data_points, logging, storage};
+
+/// Adds every interface to `linker`. `get` finds the [`HostState`] in the store.
+///
+/// The generated `Guest::add_to_linker` gives a function only the [`HostState`]. Charging
+/// fuel needs the store, so each function is added here instead. The capability check
+/// still comes first. An argument has been copied out of the app by the time it's charged
+/// for, so an app that can't pay gets at most that one copy.
+pub fn add_to_linker<T: 'static>(
+    linker: &mut Linker<T>,
+    get: fn(&mut T) -> &mut HostState,
+) -> wasmtime::Result<()> {
+    linker.instance("omnirt:app/logging@0.1.0")?.func_wrap(
+        "log",
+        move |mut store: StoreContextMut<'_, T>, (message,): (String,)| {
+            fuel::charge(&mut store, fuel::CALL + fuel::copying(message.len()))?;
+            logging::Host::log(get(store.data_mut()), message)
+        },
+    )?;
+
+    let mut storage = linker.instance("omnirt:app/storage@0.1.0")?;
+    storage.func_wrap(
+        "get",
+        move |mut store: StoreContextMut<'_, T>, (key,): (Vec<u8>,)| {
+            app_storage(get(store.data_mut()), "omnirt.storage_get")?;
+            fuel::charge(&mut store, fuel::CALL + fuel::copying(key.len()))?;
+            let value = storage::Host::get(get(store.data_mut()), key)?;
+            let len = value.as_ref().map_or(0, Vec::len);
+            fuel::charge(&mut store, fuel::copying(len))?;
+            Ok((value,))
+        },
+    )?;
+    storage.func_wrap(
+        "set",
+        move |mut store: StoreContextMut<'_, T>, (key, value): (Vec<u8>, Vec<u8>)| {
+            let app = app_storage(get(store.data_mut()), "omnirt.storage_set")?;
+            let copied = fuel::copying(key.len()) + fuel::copying(value.len());
+            let change = fuel::changing_storage(app.used_bytes());
+            fuel::charge(&mut store, fuel::CALL + copied + change)?;
+            Ok((storage::Host::set(get(store.data_mut()), key, value)?,))
+        },
+    )?;
+    storage.func_wrap(
+        "delete",
+        move |mut store: StoreContextMut<'_, T>, (key,): (Vec<u8>,)| {
+            let app = app_storage(get(store.data_mut()), "omnirt.storage_delete")?;
+            let change = fuel::changing_storage(app.used_bytes());
+            fuel::charge(&mut store, fuel::CALL + fuel::copying(key.len()) + change)?;
+            Ok((storage::Host::delete(get(store.data_mut()), key)?,))
+        },
+    )?;
+
+    linker.instance("omnirt:app/clock@0.1.0")?.func_wrap(
+        "now",
+        move |mut store: StoreContextMut<'_, T>, (): ()| {
+            let seconds = clock::Host::now(get(store.data_mut()))?;
+            fuel::charge(&mut store, fuel::CALL)?;
+            Ok((seconds,))
+        },
+    )?;
+
+    linker.instance("omnirt:app/data-points@0.1.0")?.func_wrap(
+        "get",
+        move |mut store: StoreContextMut<'_, T>, (name,): (String,)| {
+            fuel::charge(&mut store, fuel::CALL + fuel::copying(name.len()))?;
+            let value = data_points::Host::get(get(store.data_mut()), name)?;
+            let len = value.as_ref().map_or(0, String::len);
+            fuel::charge(&mut store, fuel::copying(len))?;
+            Ok((value,))
+        },
+    )
+}
 
 impl logging::Host for HostState {
     fn log(&mut self, message: String) -> wasmtime::Result<()> {

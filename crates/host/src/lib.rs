@@ -14,6 +14,7 @@
 //! - [`context`]: who is using the app. Apps see it only through granted data points.
 //! - [`storage`]: each app's key-value storage.
 //! - [`Clock`]: where the time comes from.
+//! - [`fuel`]: what each call costs.
 //!
 //! The functions are described for app authors in `docs/application-format.md`.
 
@@ -26,6 +27,7 @@ use wasmtime::{Caller, Extern, FuncType, Linker, ValType};
 pub mod capabilities;
 pub mod component;
 pub mod context;
+pub mod fuel;
 pub mod storage;
 
 pub use capabilities::{CapabilityDenied, Grants};
@@ -251,6 +253,7 @@ pub fn add_to_linker<T: 'static>(
         "log",
         move |mut caller: Caller<'_, T>, ptr: i32, len: i32| -> wasmtime::Result<()> {
             const NAME: &str = "omnirt.log";
+            fuel::charge(&mut caller, fuel::CALL)?;
             let bytes = read(&mut caller, NAME, ptr, len)?;
             let line = String::from_utf8(bytes).map_err(|_| HostError::InvalidUtf8)?;
             get(caller.data_mut()).log_line(&line)
@@ -269,10 +272,13 @@ pub fn add_to_linker<T: 'static>(
             const NAME: &str = "omnirt.storage_get";
             // The capability check comes before anything else.
             let storage = storage(get(caller.data_mut()), NAME)?;
+            fuel::charge(&mut caller, fuel::CALL)?;
             let key = read(&mut caller, NAME, key_ptr, key_len)?;
             let Some(value) = storage.get(&key) else {
                 return Ok(status::NOT_FOUND);
             };
+            // The host has copied the value by now, whether or not it fits.
+            fuel::charge(&mut caller, fuel::copying(value.len()))?;
             // Copy the value only if it fits. Either way, return its length, so an app
             // with a buffer that's too small can grow it and ask again.
             if value.len() <= buf_len as u32 as usize {
@@ -294,8 +300,10 @@ pub fn add_to_linker<T: 'static>(
             const NAME: &str = "omnirt.storage_set";
             // The capability check comes before anything else.
             let storage = storage(get(caller.data_mut()), NAME)?;
+            fuel::charge(&mut caller, fuel::CALL)?;
             let key = read(&mut caller, NAME, key_ptr, key_len)?;
             let value = read(&mut caller, NAME, value_ptr, value_len)?;
+            fuel::charge(&mut caller, fuel::changing_storage(storage.used_bytes()))?;
             storage
                 .set(&key, &value)
                 .map_or_else(storage_error, |()| Ok(status::OK))
@@ -308,7 +316,9 @@ pub fn add_to_linker<T: 'static>(
         move |mut caller: Caller<'_, T>, key_ptr: i32, key_len: i32| -> wasmtime::Result<i32> {
             const NAME: &str = "omnirt.storage_delete";
             let storage = storage(get(caller.data_mut()), NAME)?;
+            fuel::charge(&mut caller, fuel::CALL)?;
             let key = read(&mut caller, NAME, key_ptr, key_len)?;
+            fuel::charge(&mut caller, fuel::changing_storage(storage.used_bytes()))?;
             storage
                 .delete(&key)
                 .map_or_else(storage_error, |deleted| Ok(i32::from(deleted)))
@@ -325,6 +335,7 @@ pub fn add_to_linker<T: 'static>(
               buf_len: i32|
               -> wasmtime::Result<i32> {
             const NAME: &str = "omnirt.data_point_get";
+            fuel::charge(&mut caller, fuel::CALL)?;
             // Which capability is needed depends on the name, so read it first. Reading
             // the app's own memory is safe; nothing about the person is touched until the
             // capability check below has passed.
@@ -333,6 +344,7 @@ pub fn add_to_linker<T: 'static>(
             let Some(value) = get(caller.data_mut()).read_data_point(&name)? else {
                 return Ok(status::NOT_FOUND);
             };
+            fuel::charge(&mut caller, fuel::copying(value.len()))?;
             // As with storage_get: copy the value only if it fits, and return its length
             // either way.
             if value.len() <= buf_len as u32 as usize {
@@ -347,6 +359,7 @@ pub fn add_to_linker<T: 'static>(
         "clock_now",
         move |mut caller: Caller<'_, T>| -> wasmtime::Result<i32> {
             let seconds = get(caller.data_mut()).read_clock()?;
+            fuel::charge(&mut caller, fuel::CALL)?;
             // The app reads the bits as unsigned, like a length.
             Ok(u32::try_from(seconds).unwrap_or(u32::MAX) as i32)
         },
@@ -391,7 +404,7 @@ fn range(ptr: i32, len: i32, size: usize) -> Option<std::ops::Range<usize>> {
     (end <= size).then_some(start..end)
 }
 
-/// Copies `len` bytes at `ptr` out of the app's memory.
+/// Copies `len` bytes at `ptr` out of the app's memory, and charges for them first.
 fn read<T>(
     caller: &mut Caller<'_, T>,
     function: &'static str,
@@ -399,9 +412,10 @@ fn read<T>(
     len: i32,
 ) -> wasmtime::Result<Vec<u8>> {
     let memory = memory(caller, function)?;
-    let data = memory.data(&*caller);
-    let range = range(ptr, len, data.len()).ok_or(HostError::OutOfBounds { function })?;
-    Ok(data[range].to_vec())
+    let size = memory.data_size(&*caller);
+    let range = range(ptr, len, size).ok_or(HostError::OutOfBounds { function })?;
+    fuel::charge(&mut *caller, fuel::copying(range.len()))?;
+    Ok(memory.data(&*caller)[range].to_vec())
 }
 
 /// Copies `bytes` into the app's memory at `ptr`.
@@ -422,7 +436,7 @@ fn write<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmtime::{Engine, Module, Store};
+    use wasmtime::{Config, Engine, Module, Store};
 
     #[test]
     fn pointers_outside_the_apps_memory_are_refused() {
@@ -431,7 +445,7 @@ mod tests {
             (import "omnirt" "log" (func $log (param i32 i32)))
             (memory (export "memory") 1)
             (func (export "run") (call $log (i32.const 65526) (i32.const 100))))"#;
-        let engine = Engine::default();
+        let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
         let module = Module::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
         let mut linker = Linker::new(&engine);
         add_to_linker(&mut linker, |state: &mut HostState| state).unwrap();
@@ -446,6 +460,7 @@ mod tests {
                 Arc::new(SystemTime::now),
             ),
         );
+        store.set_fuel(1_000_000).unwrap();
         let instance = linker.instantiate(&mut store, &module).unwrap();
         let run = instance
             .get_typed_func::<(), ()>(&mut store, "run")

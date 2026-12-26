@@ -3,12 +3,13 @@
 //! | Limit | How Wasmtime enforces it | What it measures |
 //! | --- | --- | --- |
 //! | memory | a [`ResourceLimiter`] ([`MemoryLimiter`]) | bytes of memory |
-//! | fuel | [`Config::consume_fuel`] | roughly, WebAssembly instructions run |
+//! | fuel | [`Config::consume_fuel`] | roughly, WebAssembly instructions run, plus what host functions charge ([`omnirt_host::fuel`]) |
 //! | time | [`Config::epoch_interruption`] and an [`EpochTicker`] | wall-clock time |
 //!
 //! Fuel and time are different on purpose. Fuel is the same on any machine, so it is the
-//! fair way to limit work, but it doesn't count time spent waiting or inside host
-//! functions. The time limit does. Each covers the other's blind spot.
+//! fair way to limit work, but what a host function costs is set in advance, not timed, so
+//! a slow disk or a long wait doesn't use more. The time limit counts those. Each covers
+//! the other's blind spot.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

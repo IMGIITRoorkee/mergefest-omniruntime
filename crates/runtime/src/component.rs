@@ -1,6 +1,6 @@
 use super::{Capability, Engine, LoadError, Manifest, RunData};
-use omnirt_host::component::{Guest, GuestPre};
-use wasmtime::component::{Component, HasSelf, Linker};
+use omnirt_host::component::{GuestPre, add_to_linker};
+use wasmtime::component::{Component, Linker};
 
 pub(super) fn load(
     engine: &Engine,
@@ -42,7 +42,7 @@ pub(super) fn load(
         }
     }
     let mut linker = Linker::<RunData>::new(engine);
-    Guest::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| &mut data.host).map_err(invalid)?;
+    add_to_linker(&mut linker, |data: &mut RunData| &mut data.host).map_err(invalid)?;
     let pre = linker.instantiate_pre(&component).map_err(invalid)?;
     GuestPre::new(pre).map_err(invalid)
 }

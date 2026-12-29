@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
-use omnirt_bundle::{Bundle, PublicKey, SigningKey, parse_trusted_keys};
+use omnirt_bundle::{Bundle, BundleFormat, PublicKey, SigningKey, parse_trusted_keys};
 use omnirt_host::{ExecutionContext, HostError, Storage};
 use omnirt_manifest::{Capability, Manifest};
 use omnirt_runtime::{App, LimitExceeded, RunError, RunOptions, Runtime};
@@ -51,6 +51,9 @@ enum Command {
         /// Skip the `[build]` command in app.toml and bundle existing files as-is.
         #[arg(long)]
         no_build: bool,
+        /// Bundle format version: 1 (uncompressed tar) or 2 (zstd-compressed tar).
+        #[arg(long, default_value_t = BundleFormat::V1)]
+        format: BundleFormat,
     },
     /// Generate an Ed25519 key pair for signing and verifying bundles.
     Keygen {
@@ -197,7 +200,8 @@ fn main() -> ExitCode {
             app,
             output,
             no_build,
-        } => (false, build(&app, output, no_build)),
+            format,
+        } => (false, build(&app, output, no_build, format)),
         Command::Keygen { output } => (false, keygen(&output)),
         Command::Sign {
             bundle,
@@ -308,7 +312,7 @@ fn run_build_command(dir: &Path, command: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn build(dir: &Path, output: Option<PathBuf>, no_build: bool) -> Result<()> {
+fn build(dir: &Path, output: Option<PathBuf>, no_build: bool, format: BundleFormat) -> Result<()> {
     if !dir.is_dir() {
         return Err((
             Failure::InvalidApp,
@@ -327,7 +331,7 @@ fn build(dir: &Path, output: Option<PathBuf>, no_build: bool) -> Result<()> {
     let (bundle, _) = open(dir)?;
     let output = output.unwrap_or_else(|| dir.join(bundle.file_name()));
     bundle
-        .write_to_path(&output)
+        .write_to_path_with_format(&output, format)
         .map_err(|err| (Failure::Other, err.into()))?;
     println!("Built {}", output.display());
     println!("Digest {}", bundle.digest());
@@ -389,6 +393,7 @@ fn sign(bundle_path: &Path, key_path: &Path, output: Option<PathBuf>) -> Result<
     let key = SigningKey::read_path(key_path)
         .with_context(|| format!("couldn't read signing key {}", key_path.display()))
         .map_err(|err| (Failure::Usage, err))?;
+    let format = bundle.format().unwrap_or(BundleFormat::V1);
     let signed = bundle.sign(&key);
     let dest = output.as_deref().unwrap_or(bundle_path);
     if output.is_none() {
@@ -399,7 +404,11 @@ fn sign(bundle_path: &Path, key_path: &Path, output: Option<PathBuf>) -> Result<
         let mut tmp = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("couldn't create temporary file in {}", parent.display()))
             .map_err(|err| (Failure::Other, err))?;
-        std::io::Write::write_all(&mut tmp, &signed.to_bytes())
+        let bytes = signed
+            .to_bytes_with_format(format)
+            .with_context(|| format!("couldn't encode signed bundle for {}", dest.display()))
+            .map_err(|err| (Failure::Other, err))?;
+        std::io::Write::write_all(&mut tmp, &bytes)
             .with_context(|| format!("couldn't write signed bundle to {}", dest.display()))
             .map_err(|err| (Failure::Other, err))?;
         tmp.as_file()
@@ -419,7 +428,7 @@ fn sign(bundle_path: &Path, key_path: &Path, output: Option<PathBuf>) -> Result<
             .map_err(|err| (Failure::Other, err))?;
     } else {
         signed
-            .write_to_path(dest)
+            .write_to_path_with_format(dest, format)
             .with_context(|| format!("couldn't write signed bundle to {}", dest.display()))
             .map_err(|err| (Failure::Other, err))?;
     }
@@ -624,12 +633,16 @@ fn verify(path: &Path, trusted_specs: &[String], json: bool) -> Result<()> {
             "ok": true,
             "name": manifest.name,
             "version": manifest.version.to_string(),
+            "format": bundle.format().map(BundleFormat::version),
             "digest": bundle.digest().to_string(),
             "signer": bundle.signer().map(|key| key.to_string()),
         });
         println!("{result}");
     } else {
         println!("{} {} is ok", manifest.name, manifest.version);
+        if let Some(format) = bundle.format() {
+            println!("Format {format}");
+        }
         println!("Digest {}", bundle.digest());
         match bundle.signer() {
             Some(signer) => println!("Signed by {signer}"),

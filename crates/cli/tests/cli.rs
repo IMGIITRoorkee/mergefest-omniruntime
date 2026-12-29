@@ -865,3 +865,99 @@ fn tampered_signed_bundle_is_refused_even_without_trusted_key() {
         );
     }
 }
+
+#[test]
+fn build_verify_sign_and_run_format_2_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    make_app(dir.path(), "hello_world", "hello", "");
+    fs::create_dir(dir.path().join("hello_world/assets")).unwrap();
+    fs::write(
+        dir.path().join("hello_world/assets/pad.txt"),
+        "omniruntime ".repeat(1024),
+    )
+    .unwrap();
+
+    let built_v1 = omnirt(dir.path(), &["build", "hello_world", "-o", "v1.omni"]);
+    assert!(built_v1.status.success(), "{}", stderr(&built_v1));
+    let built_v2 = omnirt(
+        dir.path(),
+        &["build", "hello_world", "--format", "2", "-o", "v2.omni"],
+    );
+    assert!(built_v2.status.success(), "{}", stderr(&built_v2));
+
+    let v1_bytes = fs::read(dir.path().join("v1.omni")).unwrap();
+    let v2_bytes = fs::read(dir.path().join("v2.omni")).unwrap();
+    assert_eq!(&v2_bytes[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+    assert!(
+        v2_bytes.len() < v1_bytes.len(),
+        "v2 ({}) should be smaller than v1 ({})",
+        v2_bytes.len(),
+        v1_bytes.len()
+    );
+
+    let v1_verify = omnirt(dir.path(), &["verify", "v1.omni"]);
+    assert!(v1_verify.status.success(), "{}", stderr(&v1_verify));
+    assert!(stdout(&v1_verify).contains("Format 1\n"));
+
+    let v2_verify = omnirt(dir.path(), &["verify", "v2.omni"]);
+    assert!(v2_verify.status.success(), "{}", stderr(&v2_verify));
+    assert!(stdout(&v2_verify).contains("Format 2\n"));
+
+    let (v1_json, _) = json_result(dir.path(), &["verify", "--json", "v1.omni"], 0);
+    let (v2_json, _) = json_result(dir.path(), &["verify", "--json", "v2.omni"], 0);
+    assert_eq!(v1_json["format"], 1);
+    assert_eq!(v2_json["format"], 2);
+    assert_eq!(v1_json["digest"], v2_json["digest"]);
+
+    // Folders do not report a bundle format.
+    let dir_verify = omnirt(dir.path(), &["verify", "hello_world"]);
+    assert!(dir_verify.status.success(), "{}", stderr(&dir_verify));
+    assert!(!stdout(&dir_verify).contains("Format "));
+    let (dir_json, _) = json_result(dir.path(), &["verify", "--json", "hello_world"], 0);
+    assert_eq!(dir_json.get("format"), Some(&serde_json::Value::Null));
+
+    // Running a format 2 bundle works.
+    let ran = omnirt(dir.path(), &["run", "--quiet", "v2.omni"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    assert_eq!(stdout(&ran), "Hello from OmniRuntime!\n");
+
+    // Signing preserves format 2 and keeps the digest identical.
+    assert!(
+        omnirt(dir.path(), &["keygen", "--output", "dev.key"])
+            .status
+            .success()
+    );
+    let signed = omnirt(
+        dir.path(),
+        &[
+            "sign",
+            "v2.omni",
+            "--key",
+            "dev.key",
+            "-o",
+            "v2-signed.omni",
+        ],
+    );
+    assert!(signed.status.success(), "{}", stderr(&signed));
+    assert_eq!(
+        &fs::read(dir.path().join("v2-signed.omni")).unwrap()[..4],
+        &[0x28, 0xB5, 0x2F, 0xFD]
+    );
+    let (signed_json, _) = json_result(
+        dir.path(),
+        &[
+            "verify",
+            "--json",
+            "--trusted-key",
+            "dev.key.pub",
+            "v2-signed.omni",
+        ],
+        0,
+    );
+    assert_eq!(signed_json["format"], 2);
+    assert_eq!(signed_json["digest"], v1_json["digest"]);
+
+    // Unsupported format flag fails with usage exit code.
+    let bad = omnirt(dir.path(), &["build", "hello_world", "--format", "3"]);
+    assert_eq!(bad.status.code(), Some(2));
+}

@@ -18,7 +18,7 @@
 //! The functions are described for app authors in `docs/application-format.md`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use omnirt_manifest::Capability;
 use wasmtime::{Caller, Extern, FuncType, Linker, ValType};
@@ -26,10 +26,12 @@ use wasmtime::{Caller, Extern, FuncType, Linker, ValType};
 pub mod capabilities;
 pub mod component;
 pub mod context;
+pub mod network;
 pub mod storage;
 
 pub use capabilities::{CapabilityDenied, Grants};
 pub use context::{ExecutionContext, Person};
+pub use network::NetworkPolicy;
 pub use storage::{AppStorage, Storage, StorageError};
 
 /// The import module every host function lives in.
@@ -48,6 +50,20 @@ pub mod status {
     pub const QUOTA_EXCEEDED: i32 = -2;
     /// The key is empty or longer than 256 bytes.
     pub const INVALID_KEY: i32 = -3;
+    /// The target origin (or resolved IP / redirect target) is not allowed.
+    pub const ERR_ORIGIN_DENIED: i32 = -10;
+    /// The HTTP method, URL, headers, or body is invalid or exceeds size limits.
+    pub const ERR_INVALID_REQUEST: i32 = -11;
+    /// The app reached the per-run HTTP request cap.
+    pub const ERR_TOO_MANY_REQUESTS: i32 = -12;
+    /// The request exceeded the redirect limit.
+    pub const ERR_TOO_MANY_REDIRECTS: i32 = -13;
+    /// The response headers or body exceeded the size limit.
+    pub const ERR_RESPONSE_TOO_LARGE: i32 = -14;
+    /// The request timed out or hit the run's wall-clock deadline.
+    pub const ERR_TIMEOUT: i32 = -15;
+    /// A transport or DNS error occurred.
+    pub const ERR_NETWORK: i32 = -16;
 }
 
 /// A function an app may import from [`MODULE`].
@@ -124,6 +140,24 @@ pub const FUNCTIONS: &[HostFunction] = &[
         results: 1,
         capability: Some(Capability::Clock),
     },
+    HostFunction {
+        name: "http_request",
+        params: 8,
+        results: 1,
+        capability: Some(Capability::Network),
+    },
+    HostFunction {
+        name: "http_response_headers",
+        params: 2,
+        results: 1,
+        capability: Some(Capability::Network),
+    },
+    HostFunction {
+        name: "http_response_body",
+        params: 2,
+        results: 1,
+        capability: Some(Capability::Network),
+    },
 ];
 
 /// Looks up a host function by its import name.
@@ -148,6 +182,7 @@ pub struct HostState {
     clock: Clock,
     /// The time this run was given, once it has asked.
     now: Option<u64>,
+    network: network::NetworkState,
 }
 
 impl HostState {
@@ -168,7 +203,14 @@ impl HostState {
             logged_bytes: 0,
             clock,
             now: None,
+            network: network::NetworkState::default(),
         }
+    }
+
+    /// Configures the run's network allowlist and wall-clock deadline.
+    pub fn with_network(mut self, policy: NetworkPolicy, deadline: Option<Instant>) -> Self {
+        self.network = network::NetworkState::new(policy, deadline);
+        self
     }
 
     /// The time in whole seconds since 1970. It stays the same for the whole run, so an
@@ -349,6 +391,79 @@ pub fn add_to_linker<T: 'static>(
             let seconds = get(caller.data_mut()).read_clock()?;
             // The app reads the bits as unsigned, like a length.
             Ok(u32::try_from(seconds).unwrap_or(u32::MAX) as i32)
+        },
+    )?;
+    linker.func_wrap(
+        MODULE,
+        "http_request",
+        move |mut caller: Caller<'_, T>,
+              method_ptr: i32,
+              method_len: i32,
+              url_ptr: i32,
+              url_len: i32,
+              headers_ptr: i32,
+              headers_len: i32,
+              body_ptr: i32,
+              body_len: i32|
+              -> wasmtime::Result<i32> {
+            const NAME: &str = "omnirt.http_request";
+            // The capability check comes before anything else.
+            get(caller.data_mut())
+                .grants
+                .require(Capability::Network, NAME)?;
+            let method = read(&mut caller, NAME, method_ptr, method_len)?;
+            let url = read(&mut caller, NAME, url_ptr, url_len)?;
+            let headers = read(&mut caller, NAME, headers_ptr, headers_len)?;
+            let body = read(&mut caller, NAME, body_ptr, body_len)?;
+            Ok(get(caller.data_mut())
+                .network
+                .send_request(&method, &url, &headers, &body))
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "http_response_headers",
+        move |mut caller: Caller<'_, T>, buf_ptr: i32, buf_len: i32| -> wasmtime::Result<i32> {
+            const NAME: &str = "omnirt.http_response_headers";
+            get(caller.data_mut())
+                .grants
+                .require(Capability::Network, NAME)?;
+            let Some(bytes) = get(caller.data_mut())
+                .network
+                .last_response
+                .as_ref()
+                .map(|r| r.headers.clone())
+            else {
+                return Ok(status::NOT_FOUND);
+            };
+            if bytes.len() <= buf_len as u32 as usize {
+                write(&mut caller, NAME, buf_ptr, &bytes)?;
+            }
+            Ok(i32::try_from(bytes.len()).unwrap_or(i32::MAX))
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "http_response_body",
+        move |mut caller: Caller<'_, T>, buf_ptr: i32, buf_len: i32| -> wasmtime::Result<i32> {
+            const NAME: &str = "omnirt.http_response_body";
+            get(caller.data_mut())
+                .grants
+                .require(Capability::Network, NAME)?;
+            let Some(bytes) = get(caller.data_mut())
+                .network
+                .last_response
+                .as_ref()
+                .map(|r| r.body.clone())
+            else {
+                return Ok(status::NOT_FOUND);
+            };
+            if bytes.len() <= buf_len as u32 as usize {
+                write(&mut caller, NAME, buf_ptr, &bytes)?;
+            }
+            Ok(i32::try_from(bytes.len()).unwrap_or(i32::MAX))
         },
     )?;
 

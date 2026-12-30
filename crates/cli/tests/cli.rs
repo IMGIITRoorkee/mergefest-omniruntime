@@ -961,3 +961,127 @@ fn build_verify_sign_and_run_format_2_bundle() {
     let bad = omnirt(dir.path(), &["build", "hello_world", "--format", "3"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn an_app_makes_http_requests_only_to_allowed_origins() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/hi");
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhi-cli",
+            );
+        }
+    });
+
+    let u_esc: String = url.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let u_len = url.len();
+    let wat = format!(
+        r#"(module
+  (import "omnirt" "log" (func $log (param i32 i32)))
+  (import "omnirt" "http_request" (func $http_request (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "omnirt" "http_response_body" (func $http_response_body (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "GET")
+  (data (i32.const 16) "{u_esc}")
+  (data (i32.const 200) "denied")
+  (data (i32.const 220) "other")
+  (func (export "run")
+    (local $code i32)
+    (local $len i32)
+    (local.set $code
+      (call $http_request
+        (i32.const 0) (i32.const 3)
+        (i32.const 16) (i32.const {u_len})
+        (i32.const 0) (i32.const 0)
+        (i32.const 0) (i32.const 0)))
+    (if (i32.eq (local.get $code) (i32.const 200))
+      (then
+        (local.set $len (call $http_response_body (i32.const 1024) (i32.const 256)))
+        (call $log (i32.const 1024) (local.get $len))
+      )
+      (else
+        (if (i32.eq (local.get $code) (i32.const -10))
+          (then (call $log (i32.const 200) (i32.const 6))) (else (call $log (i32.const 220) (i32.const 5)))
+        )
+      )
+    )
+  )
+)"#
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("net_app");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("app.toml"),
+        format!(
+            "manifest_version = 1\n\n[app]\nname = \"net_app\"\nversion = \"0.1.0\"\n\n[execution]\nentry = \"app.wasm\"\n\n[capabilities]\nnetwork = [\"{origin}\"]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(app_dir.join("app.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+
+    // Without --grant network -> capability denied (exit code 4).
+    let no_grant = omnirt(dir.path(), &["run", "--quiet", "net_app"]);
+    assert_eq!(no_grant.status.code(), Some(4), "{}", stderr(&no_grant));
+
+    // Invalid --allow-origin with path -> usage error (exit code 2).
+    let bad_origin = omnirt(
+        dir.path(),
+        &[
+            "run",
+            "--quiet",
+            "--grant",
+            "network",
+            "--allow-origin",
+            "https://example.com/path",
+            "net_app",
+        ],
+    );
+    assert_eq!(bad_origin.status.code(), Some(2), "{}", stderr(&bad_origin));
+
+    // Loopback http:// without --allow-local-network -> origin denied (-10).
+    let no_local = omnirt(
+        dir.path(),
+        &[
+            "run",
+            "--quiet",
+            "--grant",
+            "network",
+            "--allow-origin",
+            &origin,
+            "net_app",
+        ],
+    );
+    assert!(no_local.status.success(), "{}", stderr(&no_local));
+    assert_eq!(stdout(&no_local), "denied\n");
+
+    // With --grant network --allow-origin <origin> --allow-local-network -> succeeds.
+    let ok = omnirt(
+        dir.path(),
+        &[
+            "run",
+            "--quiet",
+            "--grant",
+            "network",
+            "--allow-origin",
+            &origin,
+            "--allow-local-network",
+            "net_app",
+        ],
+    );
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert_eq!(stdout(&ok), "hi-cli\n");
+
+    server.join().unwrap();
+}

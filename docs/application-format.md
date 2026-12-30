@@ -40,6 +40,7 @@ fuel = 50_000_000
 storage = true
 clock = false
 data_points = []
+network = []
 ```
 
 | Field | Required | Allowed values | Default |
@@ -57,6 +58,7 @@ data_points = []
 | `capabilities.storage` | no | `true` or `false` | `false` |
 | `capabilities.clock` | no | `true` or `false` | `false` |
 | `capabilities.data_points` | no | data points by their Omniport names. Only `"person.full_name"` so far | `[]` |
+| `capabilities.network` | no | exact `https://host[:port]` (or `http://` loopback) origins without paths, queries, fragments, userinfo, or wildcards | `[]` |
 
 Unknown keys are errors, so a typo is reported instead of ignored. The name is also the name of the app's storage.
 
@@ -85,6 +87,9 @@ All come from the import module `omnirt`. Every parameter and result is an `i32`
 | `storage_delete(key_ptr, key_len) -> i32` | storage | Deletes a key in this app's storage. Returns `1` if it existed, `0` if it was missing, or `-3` if the key is empty or longer than 256 bytes. |
 | `data_point_get(name_ptr, name_len, buf_ptr, buf_len) -> i32` | the data point named, such as `person.full_name` | Reads a data point about the person using the app. Returns `-1` if the run has no person or they have no value for it. Otherwise returns the value's length, and copies the UTF-8 value into the buffer if it fits, as `storage_get` does. |
 | `clock_now() -> i32` | clock | Returns the current time in whole seconds since 1970-01-01 00:00 UTC. Read the result as unsigned: it lasts until 2106. Every call in one run returns the same time. |
+| `http_request(method_ptr, method_len, url_ptr, url_len, headers_ptr, headers_len, body_ptr, body_len) -> i32` | network | Sends an HTTP request (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`) to an allowed origin. Headers are UTF-8 `Name: Value\n` lines (host and hop-by-hop headers are rejected). Buffers the latest response and returns the HTTP status code (`100..=599`), or a negative code: `-10` origin denied, `-11` invalid request, `-12` too many requests (max 20/run), `-13` too many redirects (max 5), `-14` response too large (max 16 KiB headers / 1 MiB body), `-15` timeout, `-16` network error. |
+| `http_response_headers(buf_ptr, buf_len) -> i32` | network | Reads the buffered response headers (`lowercase-name: value\n`) using the same grow-on-retry convention as `storage_get`. Returns `-1` if no response is buffered. |
+| `http_response_body(buf_ptr, buf_len) -> i32` | network | Reads the buffered response body bytes using the same grow-on-retry convention as `storage_get`. Returns `-1` if no response is buffered. |
 
 These stop the app instead of returning a code: a pointer outside its memory, log text that isn't UTF-8, logging too much, calling a function without the capability it needs, or asking `data_point_get` for a data point omnirt doesn't support. See [capability-system.md](capability-system.md).
 

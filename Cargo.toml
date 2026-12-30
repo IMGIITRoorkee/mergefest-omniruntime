@@ -30,6 +30,8 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 toml = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
 # Only what's needed to run core modules. The defaults also pull in the component
 # model, GC, threads and async, which OmniRuntime doesn't use and which double the build time.
 wasmtime = { version = "51", default-features = false, features = [

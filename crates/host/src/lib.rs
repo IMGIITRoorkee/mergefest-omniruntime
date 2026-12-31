@@ -14,6 +14,8 @@
 //! - [`context`]: who is using the app. Apps see it only through granted data points.
 //! - [`storage`]: each app's key-value storage.
 //! - [`Clock`]: where the time comes from.
+//! - [`HostState::with_input`] and [`HostState::take_output`]: what goes into a run and what
+//!   comes out.
 //!
 //! The functions are described for app authors in `docs/application-format.md`.
 
@@ -38,13 +40,19 @@ pub const MODULE: &str = "omnirt";
 /// The most log output one run may write, in bytes.
 pub const MAX_LOG_BYTES: usize = 1024 * 1024;
 
+/// The most input one run may be given, in bytes.
+pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+
+/// The most output one run may hand back, in bytes.
+pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// Status codes that host functions return.
 pub mod status {
     /// It worked.
     pub const OK: i32 = 0;
-    /// The key isn't set, or the data point has no value for this run.
+    /// The key isn't set, or this run has no input or no value for the data point.
     pub const NOT_FOUND: i32 = -1;
-    /// The app would be storing more than it may.
+    /// The app would be storing more than it may, or its output is too big.
     pub const QUOTA_EXCEEDED: i32 = -2;
     /// The key is empty or longer than 256 bytes.
     pub const INVALID_KEY: i32 = -3;
@@ -124,6 +132,18 @@ pub const FUNCTIONS: &[HostFunction] = &[
         results: 1,
         capability: Some(Capability::Clock),
     },
+    HostFunction {
+        name: "input_get",
+        params: 2,
+        results: 1,
+        capability: None,
+    },
+    HostFunction {
+        name: "output_set",
+        params: 2,
+        results: 1,
+        capability: None,
+    },
 ];
 
 /// Looks up a host function by its import name.
@@ -148,6 +168,9 @@ pub struct HostState {
     clock: Clock,
     /// The time this run was given, once it has asked.
     now: Option<u64>,
+    /// Shared, so that an app asking again and again doesn't make a copy each time.
+    input: Option<Arc<[u8]>>,
+    output: Option<Vec<u8>>,
 }
 
 impl HostState {
@@ -168,7 +191,25 @@ impl HostState {
             logged_bytes: 0,
             clock,
             now: None,
+            input: None,
+            output: None,
         }
+    }
+
+    /// Gives the run its input. Refuses more than [`MAX_INPUT_BYTES`].
+    pub fn with_input(mut self, input: Option<Vec<u8>>) -> Result<Self, HostError> {
+        if let Some(bytes) = &input
+            && bytes.len() > MAX_INPUT_BYTES
+        {
+            return Err(HostError::InputTooLarge(bytes.len()));
+        }
+        self.input = input.map(Arc::from);
+        Ok(self)
+    }
+
+    /// Takes the output the app has set, if any.
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        self.output.take()
     }
 
     /// The time in whole seconds since 1970. It stays the same for the whole run, so an
@@ -203,6 +244,9 @@ pub enum HostError {
     /// The run logged more than [`MAX_LOG_BYTES`].
     #[error("the app logged more than {MAX_LOG_BYTES} bytes")]
     LogLimit,
+    /// The host gave the run more than [`MAX_INPUT_BYTES`] of input.
+    #[error("the input is {0} bytes, and a run may be given at most {MAX_INPUT_BYTES}")]
+    InputTooLarge(usize),
     /// Storage was granted, but the host didn't provide any.
     #[error("the app was granted storage, but the host has none to give it")]
     NoStorage,
@@ -349,6 +393,38 @@ pub fn add_to_linker<T: 'static>(
             let seconds = get(caller.data_mut()).read_clock()?;
             // The app reads the bits as unsigned, like a length.
             Ok(u32::try_from(seconds).unwrap_or(u32::MAX) as i32)
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "input_get",
+        move |mut caller: Caller<'_, T>, buf_ptr: i32, buf_len: i32| -> wasmtime::Result<i32> {
+            const NAME: &str = "omnirt.input_get";
+            let Some(input) = get(caller.data_mut()).input.clone() else {
+                return Ok(status::NOT_FOUND);
+            };
+            // As with storage_get: copy the input only if it fits, and return its length
+            // either way.
+            if input.len() <= buf_len as u32 as usize {
+                write(&mut caller, NAME, buf_ptr, &input)?;
+            }
+            Ok(i32::try_from(input.len()).unwrap_or(i32::MAX))
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "output_set",
+        move |mut caller: Caller<'_, T>, ptr: i32, len: i32| -> wasmtime::Result<i32> {
+            const NAME: &str = "omnirt.output_set";
+            // Checked before the bytes are copied, so a huge length costs the host nothing.
+            if len as u32 as usize > MAX_OUTPUT_BYTES {
+                return Ok(status::QUOTA_EXCEEDED);
+            }
+            let output = read(&mut caller, NAME, ptr, len)?;
+            get(caller.data_mut()).output = Some(output);
+            Ok(status::OK)
         },
     )?;
 

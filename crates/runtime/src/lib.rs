@@ -122,6 +122,9 @@ pub struct RunOptions {
     pub log: LogSink,
     /// What tells the time to an app granted the clock. Defaults to the system clock.
     pub clock: Clock,
+    /// What the app gets when it asks for its input: any bytes, up to
+    /// [`omnirt_host::MAX_INPUT_BYTES`]. Defaults to no input.
+    pub input: Option<Vec<u8>>,
 }
 
 impl Default for RunOptions {
@@ -132,6 +135,7 @@ impl Default for RunOptions {
             context: ExecutionContext::default(),
             log: Arc::new(|line: &str| println!("{line}")),
             clock: Arc::new(SystemTime::now),
+            input: None,
         }
     }
 }
@@ -147,6 +151,9 @@ pub struct RunReport {
     pub elapsed: Duration,
     /// The most memory the app had at once, in bytes.
     pub peak_memory_bytes: usize,
+    /// What the app handed back, if it set an output: any bytes, up to
+    /// [`omnirt_host::MAX_OUTPUT_BYTES`]. They come from the app, so don't trust them.
+    pub output: Option<Vec<u8>>,
 }
 
 /// What each run's store holds.
@@ -299,7 +306,8 @@ impl App {
                 options.context,
                 options.log,
                 options.clock,
-            ),
+            )
+            .with_input(options.input)?,
             limiter: MemoryLimiter::new(limits.memory_bytes),
         };
 
@@ -329,6 +337,7 @@ impl App {
             fuel_used: limits.fuel - store.get_fuel().unwrap_or(0),
             elapsed: started.elapsed(),
             peak_memory_bytes: store.data().limiter.peak,
+            output: store.data_mut().host.take_output(),
         })
     }
 }

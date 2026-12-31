@@ -5,10 +5,10 @@ OmniRuntime is meant to run apps you don't fully trust. This page says what Omni
 ## What an app can do
 
 An app can compute and use memory up to its limit. Core modules can call `log`,
-`storage_get`, `storage_set`, `storage_delete`, `data_point_get` and
-`clock_now`. Components can import the four WIT interfaces
-`omnirt:app/logging`, `omnirt:app/storage`, `omnirt:app/clock` and
-`omnirt:app/data-points`. Both formats require explicit grants for storage, the
+`storage_get`, `storage_set`, `storage_delete`, `data_point_get`, `clock_now`,
+`input_get` and `output_set`. Components can import the five WIT interfaces
+`omnirt:app/logging`, `omnirt:app/storage`, `omnirt:app/clock`,
+`omnirt:app/data-points` and `omnirt:app/io`. Both formats require explicit grants for storage, the
 clock and data points. The runtime rejects other imports, including WASI, so
 apps have no direct access to files, the network, randomness, the environment
 or processes.
@@ -27,6 +27,7 @@ or processes.
 | Using all the memory | One memory per module. All modules in a component share one `memory_mb` budget | `runtime` |
 | Endless loops | One fuel budget and epoch deadline per store, including component instantiation | `runtime` |
 | Flooding the log | 1 MiB of log output per run | `host` |
+| Handing back a huge output | 1 MiB per run, checked before a core module's bytes are copied | `host` |
 | Storing too much data | `storage_kb` of keys and values per app, in memory or on disk: 1 MiB by default, 16 MiB at most | `host` |
 | Reading another app's storage | The handle is bound to a validated app name, and keys are bytes inside the data file | `host` |
 | Keeping guest memory between runs | A new instance every run | `runtime` |
@@ -60,6 +61,8 @@ crash during a write leaves a complete snapshot.
 - **An app granted the clock knows when it runs.** It can behave differently on a certain date, so a test run today doesn't show what it does tomorrow. With storage as well, it can record when each run happened, and so when a person uses it. It can also see if the host's clock is wrong.
 - **The clock isn't the only way to measure time.** `clock_now` can't time anything within a run, but an app that also has storage can compare runs to the nearest second, and whoever sees its log can time the lines.
 - **Signatures are only required when `--trusted-key` is given.** `omnirt run` accepts unsigned bundles unless `--trusted-key` is passed; managing and distributing trusted public keys is up to the host. main
+- **An app can keep what it's given.** One with storage can save its input and hand it back in a later run, even to someone else. Don't give an app an input it shouldn't remember.
+- **The output is whatever the app says.** `omnirt run` prints it as it is, control characters included, as it does with the log.
 - **An app is known by its name.** Two apps with the same name share storage.
 - **Fuel doesn't count time inside host functions.** The time limit still applies.
 - **The time limit is checked every 10 ms**, so a run may go slightly over.

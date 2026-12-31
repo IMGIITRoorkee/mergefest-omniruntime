@@ -108,7 +108,7 @@ flowchart LR
         build["build<br/>check and pack<br/>into .omni"]
         run["run<br/>verify BLAKE3 hashes<br/>Wasmtime sandbox<br/>memory, fuel, time limits"]
         check{"Capability<br/>granted?"}
-        host["Host functions<br/>log, storage,<br/>data_point_get, clock_now"]
+        host["Host functions<br/>log, storage, data_point_get,<br/>clock_now, input_get, output_set"]
     end
 
     store[("Storage<br/>per app")]

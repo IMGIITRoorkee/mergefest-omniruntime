@@ -85,10 +85,34 @@ All come from the import module `omnirt`. Every parameter and result is an `i32`
 | `storage_delete(key_ptr, key_len) -> i32` | storage | Deletes a key in this app's storage. Returns `1` if it existed, `0` if it was missing, or `-3` if the key is empty or longer than 256 bytes. |
 | `data_point_get(name_ptr, name_len, buf_ptr, buf_len) -> i32` | the data point named, such as `person.full_name` | Reads a data point about the person using the app. Returns `-1` if the run has no person or they have no value for it. Otherwise returns the value's length, and copies the UTF-8 value into the buffer if it fits, as `storage_get` does. |
 | `clock_now() -> i32` | clock | Returns the current time in whole seconds since 1970-01-01 00:00 UTC. Read the result as unsigned: it lasts until 2106. Every call in one run returns the same time. |
+| `input_get(buf_ptr, buf_len) -> i32` | none | Reads the input this run was given. Returns `-1` if there isn't one. Otherwise returns its length, and copies it into the buffer if it fits, as `storage_get` does. |
+| `output_set(ptr, len) -> i32` | none | Sets the output this run hands back, replacing any set before. Returns `0`, or `-2` if it's over 1 MiB, in which case the output set before stays. |
 
 These stop the app instead of returning a code: a pointer outside its memory, log text that isn't UTF-8, logging too much, calling a function without the capability it needs, or asking `data_point_get` for a data point omnirt doesn't support. See [capability-system.md](capability-system.md).
 
 In Rust, [`omnirt-guest`](../crates/guest) wraps all of this. `omnirt_guest::storage::delete(key)` returns `Ok(true)` for a deletion, `Ok(false)` for a missing key and `Err(StorageError::InvalidKey)` for an invalid key. Deleting a key frees the space used by both the key and its value. A subsequent `storage_get` returns `-1` until the key is set again.
+
+### Input and output
+
+A run can be given one input and can hand back one output. Both are plain bytes: text, JSON, an image, or anything else the app and its host agree on. Each can be up to 1 MiB.
+
+- **An input over the limit** is refused before the app starts. The app never sees part of it.
+- **An output over the limit** gets `-2`, and the app keeps running. It can set a smaller one.
+- **An empty input** has length `0`. That's different from no input, which is `-1`.
+- **Only a run that finishes hands back its output.** If the app crashes or goes over a limit, the output is dropped.
+
+Neither needs a capability. The input is what the host chose to give this run, and the output goes back to that host and nowhere else, so an app can't use them to reach anything it wasn't handed. The host shouldn't trust the output, as it can be any bytes.
+
+In Rust, that's `omnirt_guest::input()` and `omnirt_guest::set_output(bytes)`:
+
+```rust
+if let Some(bytes) = omnirt_guest::input() {
+    let text = String::from_utf8_lossy(&bytes).to_uppercase();
+    let _ = omnirt_guest::set_output(text.as_bytes());
+}
+```
+
+`omnirt run --input FILE` gives the app a file, and `--input -` gives it standard input. The output is printed after the run. A program that uses OmniRuntime as a library sets `RunOptions::input` and reads `RunReport::output`. [`examples/uppercase`](../examples/uppercase) is a whole app.
 
 ## Bundles (formats 1 and 2)
 

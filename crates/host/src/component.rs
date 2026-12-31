@@ -1,5 +1,5 @@
 //! Synchronous component bindings for the same host state used by core modules.
-use super::{HostError, HostState, StorageError, storage as app_storage};
+use super::{HostError, HostState, MAX_OUTPUT_BYTES, StorageError, storage as app_storage};
 
 wasmtime::component::bindgen!({
     path: "../../wit",
@@ -7,7 +7,7 @@ wasmtime::component::bindgen!({
     imports: { default: trappable },
 });
 
-use omnirt::app::{clock, data_points, logging, storage};
+use omnirt::app::{clock, data_points, io, logging, storage};
 
 impl logging::Host for HostState {
     fn log(&mut self, message: String) -> wasmtime::Result<()> {
@@ -54,6 +54,20 @@ impl clock::Host for HostState {
 impl data_points::Host for HostState {
     fn get(&mut self, name: String) -> wasmtime::Result<Option<String>> {
         self.read_data_point(&name)
+    }
+}
+
+impl io::Host for HostState {
+    fn input(&mut self) -> wasmtime::Result<Option<Vec<u8>>> {
+        Ok(self.input.as_ref().map(|input| input.to_vec()))
+    }
+
+    fn set_output(&mut self, output: Vec<u8>) -> wasmtime::Result<Result<(), io::OutputError>> {
+        if output.len() > MAX_OUTPUT_BYTES {
+            return Ok(Err(io::OutputError::TooLarge));
+        }
+        self.output = Some(output);
+        Ok(Ok(()))
     }
 }
 

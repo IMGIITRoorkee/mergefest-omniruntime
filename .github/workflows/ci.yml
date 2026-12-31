@@ -52,6 +52,7 @@ jobs:
             examples/hello-world
             examples/mess-menu
             examples/simple-counter
+            examples/uppercase
 
       - name: Check formatting
         if: matrix.toolchain == 'stable'
@@ -128,6 +129,12 @@ jobs:
           output="$("$omnirt" run --quiet --person person.toml --grant person.full_name)"
           echo "$output"
           test "$(echo "$output" | head -n 1)" = "Hello, Rahul Sharma!"
+
+          cd ../uppercase
+          "$omnirt" build
+          output="$(echo "rajma chawal, 7:30 pm" | "$omnirt" run --quiet --input - uppercase-0.1.0.omni)"
+          echo "$output"
+          test "$output" = "RAJMA CHAWAL, 7:30 PM"
 
   secrets:
     name: No secrets committed

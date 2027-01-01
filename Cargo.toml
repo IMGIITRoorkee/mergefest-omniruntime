@@ -2,7 +2,8 @@
 resolver = "3"
 members = ["crates/*"]
 # Example apps are compiled to wasm32-unknown-unknown on their own; see examples/README.md.
-exclude = ["examples"]
+# The fuzz targets need nightly Rust; see CONTRIBUTING.md.
+exclude = ["examples", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"

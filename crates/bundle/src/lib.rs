@@ -233,6 +233,15 @@ impl Bundle {
     ) -> Result<Self, BundleError> {
         for path in files.keys() {
             check_path(path)?;
+            // No folder can hold both `a` and `a/b`, so the bundle couldn't be unpacked.
+            for (at, _) in path.match_indices('/') {
+                let folder = &path[..at];
+                if files.contains_key(folder) {
+                    return Err(invalid(format!(
+                        "`{folder}` is a file, but `{path}` needs it to be a folder"
+                    )));
+                }
+            }
         }
         let total: u64 = files.values().map(|data| data.len() as u64).sum();
         if total > max_bundle_bytes {
@@ -986,6 +995,41 @@ mod tests {
             files.insert(path.to_owned(), b"x".to_vec());
             assert!(Bundle::from_files(files).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn refuses_a_path_that_is_both_a_file_and_a_folder() {
+        for (file, inside) in [
+            ("assets/menu", "assets/menu/sunday.txt"),
+            ("assets", "assets/a/b/c.txt"),
+        ] {
+            let mut files = bundle().files().clone();
+            files.insert(file.to_owned(), b"x".to_vec());
+            files.insert(inside.to_owned(), b"y".to_vec());
+
+            // Packed by hand, as `from_files` would refuse it.
+            let bytes = Bundle {
+                files: files.clone(),
+                ..bundle()
+            }
+            .to_bytes();
+            let error = Bundle::read(bytes.as_slice()).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("`{file}`")) && error.contains(inside),
+                "{error}"
+            );
+            assert!(Bundle::from_files(files).is_err(), "{file}");
+        }
+
+        // Only the same name clashes, not one that starts the same way.
+        let mut files = bundle().files().clone();
+        files.insert("assets/menu.txt".to_owned(), b"x".to_vec());
+        files.insert("assets/menu/sunday.txt".to_owned(), b"y".to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        Bundle::from_files(files)
+            .unwrap()
+            .extract_to(dir.path())
+            .unwrap();
     }
 
     #[test]

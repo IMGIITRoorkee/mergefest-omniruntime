@@ -24,7 +24,7 @@ OmniRuntime is building v0.1: a small runtime that takes an app from source to a
 - Passing input to an app and getting output back
 - Checking at load that an app only uses capabilities it asks for
 - More examples, including one in another language
-- More tests, including fuzzing the manifest and bundle readers
+- More tests
 
 ## Storage
 

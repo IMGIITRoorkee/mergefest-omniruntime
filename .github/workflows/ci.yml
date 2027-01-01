@@ -52,16 +52,19 @@ jobs:
             examples/hello-world
             examples/mess-menu
             examples/simple-counter
+            fuzz
 
       - name: Check formatting
         if: matrix.toolchain == 'stable'
         run: |
           cargo fmt --all --check
-          for manifest in examples/*/Cargo.toml; do cargo fmt --check --manifest-path "$manifest"; done
+          for manifest in examples/*/Cargo.toml fuzz/Cargo.toml; do cargo fmt --check --manifest-path "$manifest"; done
 
       - name: Lint with Clippy
         if: matrix.toolchain == 'stable'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
       - name: Run the tests
         run: cargo test --workspace
@@ -129,6 +132,50 @@ jobs:
           echo "$output"
           test "$(echo "$output" | head -n 1)" = "Hello, Rahul Sharma!"
 
+  fuzz:
+    name: Fuzz the readers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # cargo fuzz needs nightly. Pinned, so a new nightly can't break CI.
+      RUSTUP_TOOLCHAIN: nightly-2026-12-31
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install nightly Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Make the starting files
+        run: cargo run --manifest-path fuzz/Cargo.toml --example seeds
+
+      - name: Build the targets
+        run: cargo fuzz build
+
+      - name: Fuzz app.toml for a minute
+        run: cargo fuzz run manifest -- -max_total_time=60 -timeout=10
+
+      - name: Fuzz bundles for a minute
+        if: success() || failure()
+        run: cargo fuzz run bundle -- -max_total_time=60 -timeout=10
+
+      - name: Keep the input that failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
   secrets:
     name: No secrets committed
     runs-on: ubuntu-latest
@@ -167,7 +214,7 @@ jobs:
     # The one check branch protection requires, so matrix or job renames never break it.
     name: CI passed
     if: always()
-    needs: [test, secrets, workflows]
+    needs: [test, fuzz, secrets, workflows]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

@@ -128,7 +128,7 @@ To defend against zip bombs and malformed archives, `omnirt` detects format 2 fr
 - the decompressed stream is read through a bounded reader whose initial limit covers `omnirt-bundle.json` and, once the index is parsed, is raised to cover the index, an optional signature, the declared file sizes, up to 1 KiB of tar header/padding overhead per listed file, and tar end-of-archive blocks;
 - `omnirt-bundle.json` is capped at 4 MiB, `omnirt-signature.json` at 16 KiB, and declared file sizes are checked for overflow, duplicate paths, and the 64 MiB total before unpacking any files.
 
-A bundle is also refused if the index isn't first or can't be read, a file isn't in the index or is missing from the bundle, a hash doesn't match, the signature is invalid, a path leaves the bundle (`..`, `/` at the start, `\`), an entry isn't a regular file, the files add up to more than 64 MiB, or `app.toml` is invalid. Unpacking never overwrites existing files.
+A bundle is also refused if the index isn't first or can't be read, a file isn't in the index or is missing from the bundle, a hash doesn't match, the signature is invalid, a path leaves the bundle (`..`, `/` at the start, `\`), a path is both a file and a folder (`assets/menu` and `assets/menu/sunday.txt`), an entry isn't a regular file, the files add up to more than 64 MiB, or `app.toml` is invalid. Unpacking never overwrites existing files.
 
 ## Signing bundles
 

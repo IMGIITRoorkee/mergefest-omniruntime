@@ -15,6 +15,7 @@ thiserror.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 wat.workspace = true
 
 # The end-to-end tests live in the top-level tests/ folder, and run with this crate's

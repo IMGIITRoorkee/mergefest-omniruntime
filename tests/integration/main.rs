@@ -8,6 +8,7 @@ mod support;
 mod clock;
 mod components;
 mod context;
+mod fuel;
 mod io;
 mod isolation;
 mod lifecycle;

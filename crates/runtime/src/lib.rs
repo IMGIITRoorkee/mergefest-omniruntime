@@ -23,9 +23,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use omnirt_bundle::Bundle;
 use omnirt_host::{
-    CapabilityDenied, Clock, ExecutionContext, Grants, HostError, HostState, LogSink, Storage,
+    CapabilityDenied, Clock, ExecutionContext, Grants, HostError, HostState, LogSink,
+    NetworkPolicy, Storage,
 };
-use omnirt_manifest::{Capability, Manifest};
+use omnirt_manifest::{Capability, Manifest, Origin};
 use wasmtime::{Engine, ExternType, InstancePre, Linker, Module, Store, Trap};
 
 mod component;
@@ -122,6 +123,12 @@ pub struct RunOptions {
     pub log: LogSink,
     /// What tells the time to an app granted the clock. Defaults to the system clock.
     pub clock: Clock,
+    /// Origins the host is willing to allow the app to contact, intersected with
+    /// `capabilities.network` in `app.toml`. Defaults to empty.
+    pub allowed_origins: BTreeSet<Origin>,
+    /// Allow loopback connections (`127.0.0.0/8`, `::1`) and `http://` for loopback
+    /// origins. Defaults to `false`.
+    pub allow_local_network: bool,
 }
 
 impl Default for RunOptions {
@@ -132,6 +139,8 @@ impl Default for RunOptions {
             context: ExecutionContext::default(),
             log: Arc::new(|line: &str| println!("{line}")),
             clock: Arc::new(SystemTime::now),
+            allowed_origins: BTreeSet::new(),
+            allow_local_network: false,
         }
     }
 }
@@ -292,6 +301,13 @@ impl App {
             .transpose()
             .map_err(HostError::from)?;
         let limits = self.limits();
+        let started = Instant::now();
+        let deadline = started + limits.timeout;
+        let network_policy = NetworkPolicy::new(
+            &self.manifest.network_origins,
+            &options.allowed_origins,
+            options.allow_local_network,
+        );
         let data = RunData {
             host: HostState::new(
                 granted.clone(),
@@ -299,11 +315,10 @@ impl App {
                 options.context,
                 options.log,
                 options.clock,
-            ),
+            )
+            .with_network(network_policy, Some(deadline)),
             limiter: MemoryLimiter::new(limits.memory_bytes),
         };
-
-        let started = Instant::now();
         let mut store = Store::new(&self.engine, data);
         store.limiter(|data| &mut data.limiter);
         store

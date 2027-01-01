@@ -30,6 +30,9 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
+pub mod origin;
+pub use origin::Origin;
+
 /// The only `manifest_version` this crate understands.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -57,6 +60,8 @@ pub enum Capability {
     Clock,
     /// Read the full name of the person using the app (data point `person.full_name`).
     PersonFullName,
+    /// Make outbound HTTP requests to allowed origins.
+    Network,
 }
 
 impl Capability {
@@ -65,6 +70,7 @@ impl Capability {
         Capability::Storage,
         Capability::Clock,
         Capability::PersonFullName,
+        Capability::Network,
     ];
 
     /// The name used in `app.toml`, on the command line and in messages. For a data point,
@@ -74,13 +80,14 @@ impl Capability {
             Capability::Storage => "storage",
             Capability::Clock => "clock",
             Capability::PersonFullName => "person.full_name",
+            Capability::Network => "network",
         }
     }
 
     /// Whether this capability is a data point about the person using the app.
     pub fn is_data_point(self) -> bool {
         match self {
-            Capability::Storage | Capability::Clock => false,
+            Capability::Storage | Capability::Clock | Capability::Network => false,
             Capability::PersonFullName => true,
         }
     }
@@ -107,6 +114,8 @@ impl Capability {
     pub fn how_to_ask(self) -> String {
         if self.is_data_point() {
             format!("data_points = [\"{self}\"]")
+        } else if self == Capability::Network {
+            "network = [\"https://api.example.com\"]".to_owned()
         } else {
             format!("{self} = true")
         }
@@ -155,6 +164,8 @@ pub struct Manifest {
     pub limits: Limits,
     /// What the app asks to be allowed to do.
     pub capabilities: BTreeSet<Capability>,
+    /// Origins the app asks to make HTTP requests to (`capabilities.network`).
+    pub network_origins: BTreeSet<Origin>,
 }
 
 /// The optional `[build]` table.
@@ -300,6 +311,8 @@ struct RawCapabilities {
     clock: bool,
     #[serde(default)]
     data_points: Vec<String>,
+    #[serde(default)]
+    network: Vec<String>,
 }
 
 impl FromStr for Manifest {
@@ -393,6 +406,21 @@ impl FromStr for Manifest {
             }
         }
 
+        let mut network_origins = BTreeSet::new();
+        for entry in &raw.capabilities.network {
+            match Origin::parse(entry) {
+                Ok(origin) => {
+                    network_origins.insert(origin);
+                }
+                Err(message) => {
+                    problems.push(Problem::new("capabilities.network", message));
+                }
+            }
+        }
+        if !network_origins.is_empty() {
+            capabilities.insert(Capability::Network);
+        }
+
         match version {
             Ok(version) if problems.is_empty() => Ok(Manifest {
                 name: raw.app.name,
@@ -402,6 +430,7 @@ impl FromStr for Manifest {
                 build: raw.build,
                 limits,
                 capabilities,
+                network_origins,
             }),
             _ => Err(ManifestError::Invalid(problems)),
         }
@@ -673,6 +702,38 @@ data_points = ["person.email", "person.full_name", "person.phone"]
                 }
                 other => panic!("{bad}: expected build.command error, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn network_origins_are_parsed_normalized_and_validated() {
+        let text = format!(
+            "{MINIMAL}\n[capabilities]\nnetwork = [\"HTTPS://API.Example.COM:443\", \"https://other.example.com:8443\"]\n"
+        );
+        let manifest: Manifest = text.parse().unwrap();
+        assert!(manifest.capabilities.contains(&Capability::Network));
+        assert_eq!(
+            manifest.network_origins,
+            BTreeSet::from([
+                "https://api.example.com".parse().unwrap(),
+                "https://other.example.com:8443".parse().unwrap(),
+            ])
+        );
+        assert_eq!("network".parse(), Ok(Capability::Network));
+
+        let empty: Manifest = format!("{MINIMAL}\n[capabilities]\nnetwork = []\n")
+            .parse()
+            .unwrap();
+        assert!(!empty.capabilities.contains(&Capability::Network));
+        assert!(empty.network_origins.is_empty());
+
+        let bad = format!("{MINIMAL}\n[capabilities]\nnetwork = [\"https://example.com/path\"]\n");
+        match bad.parse::<Manifest>() {
+            Err(ManifestError::Invalid(problems)) => {
+                assert_eq!(problems.len(), 1);
+                assert_eq!(problems[0].field, "capabilities.network");
+            }
+            other => panic!("expected capabilities.network error, got {other:?}"),
         }
     }
 }

@@ -5,11 +5,11 @@ OmniRuntime is meant to run apps you don't fully trust. This page says what Omni
 ## What an app can do
 
 An app can compute and use memory up to its limit. Core modules can call `log`,
-`storage_get`, `storage_set`, `storage_delete`, `data_point_get` and
-`clock_now`. Components can import the four WIT interfaces
+`storage_get`, `storage_set`, `storage_delete`, `data_point_get`,
+`clock_now`, `http_request`, `http_response_headers` and `http_response_body`. Components can import the four WIT interfaces
 `omnirt:app/logging`, `omnirt:app/storage`, `omnirt:app/clock` and
-`omnirt:app/data-points`. Both formats require explicit grants for storage, the
-clock and data points. The runtime rejects other imports, including WASI, so
+`omnirt:app/data-points`. Explicit grants are required for storage, the
+clock, data points and outbound HTTP. The runtime rejects other imports, including WASI, so
 apps have no direct access to files, the network, randomness, the environment
 or processes.
 
@@ -33,6 +33,9 @@ or processes.
 | A changed bundle | A BLAKE3 hash of every file, checked before use | `bundle` |
 | A bundle that writes outside its folder | Paths are checked; unpacking never overwrites | `bundle` |
 | Running a bundle from an untrusted or forged publisher | Optional Ed25519 signature over the bundle digest, enforced with `--trusted-key` | `bundle`, `cli` |
+| Calling disallowed websites or bypassing the origin allowlist | `http_request` requires the `network` grant and exact `(scheme, host, port)` intersection of `capabilities.network` and `--allow-origin`, HTTPS-only by default, re-checked on every redirect hop (`Authorization` stripped cross-origin) | `manifest`, `host` |
+| SSRF, DNS rebinding, and cloud metadata access | Custom pinned DNS resolver validates every resolved IP before connecting and blocks private, loopback (unless `--allow-local-network`), link-local (`169.254.0.0/16`), CGNAT, multicast, reserved, IPv6 ULA/link-local, IPv4-mapped IPv6, and NAT64 ranges; `Host` and hop-by-hop request headers are rejected | `host` |
+| Slow servers or oversized HTTP payloads exhausting host resources | Per-run cap of 20 requests, max 5 redirects, 8 KiB URL, 16 KiB headers, 64 KiB request body, 1 MiB response body (with automatic decompression disabled), and shared `limits.timeout_ms` wall-clock deadline | `host`, `runtime` |
 
 ## What it relies on
 
@@ -65,5 +68,6 @@ crash during a write leaves a complete snapshot.
 - **The time limit is checked every 10 ms**, so a run may go slightly over.
 - **Only successful runs report memory use.** The summary's peak memory is the memory the app reserved (the size of its memory), not what it touched. A run that stops for a memory limit says how much the app asked for; one that stops for fuel, time or a crash says nothing about memory.
 - **Limits are per run.** Nothing limits how many runs a host starts at once.
+- **An app granted `network` can send any data it can read to its allowed origins.** Only pass `--allow-origin` for origins you trust with whatever data points or storage the same run is granted. `--allow-local-network` exposes loopback services (`127.0.0.0/8`, `::1`) on those allowed loopback origins and should only be used for local development and testing.
 
 If you find a way around something in the table, please report it as described in [SECURITY.md](../SECURITY.md).

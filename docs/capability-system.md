@@ -36,6 +36,7 @@ If you trust this app, allow it with --grant storage
 | `storage` | `storage = true` | `--grant storage` | read, set and delete keys in its own storage |
 | `clock` | `clock = true` | `--grant clock` | read the current date and time |
 | `person.full_name` | `data_points = ["person.full_name"]` | `--grant person.full_name` | read the full name of the person using it |
+| `network` | `network = ["https://api.example.com"]` | `--grant network --allow-origin https://api.example.com` | make outbound HTTP requests to allowed origins |
 
 ## The clock
 
@@ -69,6 +70,25 @@ The app reads a data point with the host function `data_point_get`, passing the 
 So the app never sees the whole person, only the data points it was granted, one at a time. The person comes from the run's *execution context*: for now, the test person given with `omnirt run --person` or `--as`.
 
 In Rust, `omnirt_guest::person::full_name()` does all of this.
+
+## Network
+
+An app asks for outbound HTTP access by listing exact origins (`scheme://host[:port]`) under `[capabilities]` in `app.toml`:
+
+```toml
+[capabilities]
+network = ["https://api.example.com"]
+```
+
+Paths, queries, fragments, userinfo, wildcards, and non-`http`/`https` schemes are rejected when `app.toml` is parsed.
+
+At run time, the runner must both grant the capability (`--grant network`) and supply one or more `--allow-origin <ORIGIN>` flags. The effective allowlist is the exact `(scheme, host, port)` intersection of `capabilities.network` and `--allow-origin`. Omitting `--allow-origin` leaves the allowlist empty (fail-closed).
+
+- **HTTPS by default:** `http://` origins and all loopback, private, link-local, and reserved IP ranges are blocked by default.
+- **Local testing (`--allow-local-network`):** disabled by default. Passing `--allow-local-network` permits loopback addresses (`127.0.0.0/8`, `::1`) and `http://` for loopback origins while keeping the origin allowlist intersection and all non-loopback private/link-local blocks active.
+- **Redirects & limits:** redirects are checked hop-by-hop against the same allowlist and IP filter (max 5 redirects; `Authorization` stripped cross-origin), requests are capped at 20 per run, and every request shares the run's `limits.timeout_ms` wall-clock deadline.
+
+In Rust, `omnirt_guest::http` provides `get`, `send`, `Request`, `Response`, and `HttpError`.
 
 ## Adding a capability
 

@@ -13,7 +13,7 @@ use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
 use omnirt_bundle::{Bundle, BundleFormat, PublicKey, SigningKey, parse_trusted_keys};
 use omnirt_host::{ExecutionContext, HostError, Storage};
-use omnirt_manifest::{Capability, Manifest};
+use omnirt_manifest::{Capability, Manifest, Origin};
 use omnirt_runtime::{App, LimitExceeded, RunError, RunOptions, Runtime};
 use serde_json::json;
 
@@ -79,10 +79,18 @@ enum Command {
         /// A .omni bundle, or an app folder with app.toml in it.
         #[arg(default_value = ".")]
         app: PathBuf,
-        /// Allow a capability the app asks for, e.g. `--grant storage` or
-        /// `--grant person.full_name`.
+        /// Allow a capability the app asks for, e.g. `--grant storage`,
+        /// `--grant network`, or `--grant person.full_name`.
         #[arg(long = "grant", value_name = "CAPABILITY")]
         grants: Vec<Capability>,
+        /// Allow the app to contact this origin (`https://host[:port]`), intersected
+        /// with `capabilities.network` in app.toml. May be passed more than once.
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origins: Vec<Origin>,
+        /// Allow loopback connections (`127.0.0.0/8`, `::1`) and `http://` for
+        /// loopback origins. Disabled by default.
+        #[arg(long)]
+        allow_local_network: bool,
         /// Root directory for persistent app storage, relative to the working directory.
         #[arg(long, value_name = "DIR", default_value = ".omnirt/storage")]
         data_dir: PathBuf,
@@ -211,6 +219,8 @@ fn main() -> ExitCode {
         Command::Run {
             app,
             grants,
+            allow_origins,
+            allow_local_network,
             data_dir,
             person,
             as_person,
@@ -225,6 +235,8 @@ fn main() -> ExitCode {
                     &app,
                     RunArgs {
                         grants,
+                        allow_origins,
+                        allow_local_network,
                         data_dir,
                         context,
                         trusted_keys,
@@ -485,6 +497,8 @@ fn context(file: Option<&Path>, test_person: Option<TestPerson>) -> Result<Execu
 
 struct RunArgs {
     grants: Vec<Capability>,
+    allow_origins: Vec<Origin>,
+    allow_local_network: bool,
     data_dir: PathBuf,
     context: ExecutionContext,
     trusted_keys: Vec<String>,
@@ -496,6 +510,8 @@ struct RunArgs {
 fn run(path: &Path, args: RunArgs) -> Result<()> {
     let RunArgs {
         grants,
+        allow_origins,
+        allow_local_network,
         data_dir,
         context,
         trusted_keys: trusted_specs,
@@ -516,9 +532,15 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
     let (bundle, app) = open(path)?;
     check_trusted_signer(path, &bundle, &trusted)?;
     let allowed: BTreeSet<Capability> = grants.into_iter().collect();
+    let allowed_origins: BTreeSet<Origin> = allow_origins.into_iter().collect();
     if context.person.is_none() && allowed.iter().any(|c| c.is_data_point()) {
         eprintln!(
             "note: a data point was granted, but there is no person to read it from, so the app gets nothing. Add --person FILE or --as student."
+        );
+    }
+    if allowed.contains(&Capability::Network) && allowed_origins.is_empty() {
+        eprintln!(
+            "note: network was granted, but no --allow-origin was given, so all HTTP requests will be denied."
         );
     }
     let storage = Storage::on_disk(data_dir);
@@ -531,6 +553,8 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
     for _ in 0..repeat {
         let options = RunOptions {
             allowed: allowed.clone(),
+            allowed_origins: allowed_origins.clone(),
+            allow_local_network,
             storage: storage.clone(),
             context: context.clone(),
             log: Arc::new(move |line: &str| {

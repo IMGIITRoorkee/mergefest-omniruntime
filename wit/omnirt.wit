@@ -21,10 +21,19 @@ interface data-points {
     get: func(name: string) -> option<string>;
 }
 
+interface io {
+    enum output-error { too-large }
+    /// The input this run was given, if any.
+    input: func() -> option<list<u8>>;
+    /// Sets the run's output, replacing any set before. At most 1 MiB.
+    set-output: func(output: list<u8>) -> result<_, output-error>;
+}
+
 world guest {
     import logging;
     import storage;
     import clock;
     import data-points;
+    import io;
     export run: func();
 }

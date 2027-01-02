@@ -38,6 +38,7 @@ jobs:
             examples/hello-world
             examples/mess-menu
             examples/simple-counter
+            examples/uppercase
 
       - name: Install wasm-tools for the component example
         run: |

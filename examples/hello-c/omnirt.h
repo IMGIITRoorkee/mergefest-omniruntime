@@ -22,5 +22,11 @@ int omnirt_data_point_get(const char *name, unsigned name_len, char *buf, unsign
 OMNIRT_IMPORT(clock_now)
 unsigned omnirt_clock_now(void);
 
+OMNIRT_IMPORT(input_get)
+int omnirt_input_get(void *buf, unsigned buf_len);
+
+OMNIRT_IMPORT(output_set)
+int omnirt_output_set(const void *output, unsigned len);
+
 #undef OMNIRT_IMPORT
 #endif

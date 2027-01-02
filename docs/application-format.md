@@ -85,10 +85,49 @@ All come from the import module `omnirt`. Every parameter and result is an `i32`
 | `storage_delete(key_ptr, key_len) -> i32` | storage | Deletes a key in this app's storage. Returns `1` if it existed, `0` if it was missing, or `-3` if the key is empty or longer than 256 bytes. |
 | `data_point_get(name_ptr, name_len, buf_ptr, buf_len) -> i32` | the data point named, such as `person.full_name` | Reads a data point about the person using the app. Returns `-1` if the run has no person or they have no value for it. Otherwise returns the value's length, and copies the UTF-8 value into the buffer if it fits, as `storage_get` does. |
 | `clock_now() -> i32` | clock | Returns the current time in whole seconds since 1970-01-01 00:00 UTC. Read the result as unsigned: it lasts until 2106. Every call in one run returns the same time. |
+| `input_get(buf_ptr, buf_len) -> i32` | none | Reads the input this run was given. Returns `-1` if there isn't one. Otherwise returns its length, and copies it into the buffer if it fits, as `storage_get` does. |
+| `output_set(ptr, len) -> i32` | none | Sets the output this run hands back, replacing any set before. Returns `0`, or `-2` if it's over 1 MiB, in which case the output set before stays. |
 
 These stop the app instead of returning a code: a pointer outside its memory, log text that isn't UTF-8, logging too much, calling a function without the capability it needs, or asking `data_point_get` for a data point omnirt doesn't support. See [capability-system.md](capability-system.md).
 
+### What each call costs in fuel
+
+Host functions use up the app's `limits.fuel` too, in core modules and components alike. A call that costs more than what's left stops the app with the usual fuel error and does nothing.
+
+| Work | Fuel |
+| --- | --- |
+| Any call | 500 |
+| Each byte copied: keys, values, log text, data point names and values, input and output | 2 |
+| `storage_set` or `storage_delete`, on top of the above | 5,000,000 |
+| Each byte of keys and values the app has stored when it calls `storage_set` or `storage_delete` | 40 |
+
+For example, `storage_set` with a 4-byte key and a 1-byte value costs 5,000,510 in an app that has stored nothing yet, and about 47 million once it has stored 1 MiB. Changing storage costs this much because every change saves everything the app has stored to disk again. With the default fuel, an app can change a small amount of storage about 200 times in one run, so keep related values under one key and save once at the end. An app that stores close to the 16 MiB maximum pays about 676 million for each change, so it may need a higher `limits.fuel`.
+
+The costs were chosen so that an app with the default limits runs out of fuel before it runs out of time. They are the same whether the storage is in memory or on disk, and whether or not a call changes anything: a missing key or a full quota doesn't make it cheaper. `storage_get` and `data_point_get` pay for the whole value even if it doesn't fit the buffer. `input_get` pays for the input only when it fits, and `output_set` doesn't pay for the bytes of an output over the limit, as neither is copied.
+
 In Rust, [`omnirt-guest`](../crates/guest) wraps all of this. `omnirt_guest::storage::delete(key)` returns `Ok(true)` for a deletion, `Ok(false)` for a missing key and `Err(StorageError::InvalidKey)` for an invalid key. Deleting a key frees the space used by both the key and its value. A subsequent `storage_get` returns `-1` until the key is set again.
+
+### Input and output
+
+A run can be given one input and can hand back one output. Both are plain bytes: text, JSON, an image, or anything else the app and its host agree on. Each can be up to 1 MiB.
+
+- **An input over the limit** is refused before the app starts. The app never sees part of it.
+- **An output over the limit** gets `-2`, and the app keeps running. It can set a smaller one.
+- **An empty input** has length `0`. That's different from no input, which is `-1`.
+- **Only a run that finishes hands back its output.** If the app crashes or goes over a limit, the output is dropped.
+
+Neither needs a capability. The input is what the host chose to give this run, and the output goes back to that host and nowhere else, so an app can't use them to reach anything it wasn't handed. The host shouldn't trust the output, as it can be any bytes.
+
+In Rust, that's `omnirt_guest::input()` and `omnirt_guest::set_output(bytes)`:
+
+```rust
+if let Some(bytes) = omnirt_guest::input() {
+    let text = String::from_utf8_lossy(&bytes).to_uppercase();
+    let _ = omnirt_guest::set_output(text.as_bytes());
+}
+```
+
+`omnirt run --input FILE` gives the app a file, and `--input -` gives it standard input. The output is printed after the run. A program that uses OmniRuntime as a library sets `RunOptions::input` and reads `RunReport::output`. [`examples/uppercase`](../examples/uppercase) is a whole app.
 
 ## Bundles (formats 1 and 2)
 

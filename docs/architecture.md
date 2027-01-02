@@ -9,7 +9,7 @@ flowchart TD
   C -->|runtime: compile, check imports and exports| D[App]
   D -->|runtime: new instance with limits, grants and execution context| E[the app's run function]
   E -->|calls a host function| F[host: check the capability, check pointers]
-  F --> G[log, storage, or a granted data point]
+  F --> G[log, input, output, storage, or a granted data point]
 ```
 
 1. **Describe.** `manifest` reads `app.toml` and checks every value.
@@ -42,7 +42,7 @@ The end-to-end tests in `tests/` run with the `runtime` crate's tests.
 
 **A fresh instance every run.** Runs share no memory, so one run can't leave anything behind for the next. The module is compiled once at load, so starting an instance is cheap.
 
-**Both fuel and a time limit.** Fuel counts WebAssembly work and is the same on every machine. The time limit counts real time, including time inside host functions. Each catches what the other misses.
+**Both fuel and a time limit.** Fuel counts WebAssembly work plus a set cost for each call to a host function, and is the same on every machine. The time limit counts real time, so it also catches a host function that is slow on one machine. Each catches what the other misses.
 
 **Per-app storage.** The host can keep storage in memory or on disk. `omnirt run` uses disk storage so apps can keep data between processes. Each app only gets a handle to its own storage.
 

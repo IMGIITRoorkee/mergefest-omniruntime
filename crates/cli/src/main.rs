@@ -4,6 +4,7 @@
 //! crates.
 
 use std::collections::BTreeSet;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
 use omnirt_bundle::{Bundle, BundleFormat, PublicKey, SigningKey, parse_trusted_keys};
-use omnirt_host::{ExecutionContext, HostError, Storage};
+use omnirt_host::{ExecutionContext, HostError, MAX_INPUT_BYTES, Storage};
 use omnirt_manifest::{Capability, Manifest};
 use omnirt_runtime::{App, LimitExceeded, RunError, RunOptions, Runtime};
 use serde_json::json;
@@ -92,6 +93,9 @@ enum Command {
         /// Run the app as a ready-made test person.
         #[arg(long = "as", value_name = "PERSON")]
         as_person: Option<TestPerson>,
+        /// Give the app this file as its input, or `-` for standard input. At most 1 MiB.
+        #[arg(long, value_name = "FILE")]
+        input: Option<PathBuf>,
         /// Require the bundle to be signed by this public key (`ed25519:...`) or a key in
         /// this file. May be passed more than once.
         #[arg(long = "trusted-key", value_name = "KEY_OR_FILE")]
@@ -214,6 +218,7 @@ fn main() -> ExitCode {
             data_dir,
             person,
             as_person,
+            input,
             trusted_keys,
             repeat,
             quiet,
@@ -227,6 +232,7 @@ fn main() -> ExitCode {
                         grants,
                         data_dir,
                         context,
+                        input,
                         trusted_keys,
                         repeat,
                         quiet,
@@ -483,10 +489,53 @@ fn context(file: Option<&Path>, test_person: Option<TestPerson>) -> Result<Execu
     })
 }
 
+/// The input from `--input`. Stops reading once it's over the limit, so a huge file or an
+/// endless pipe is refused straight away.
+fn read_input(path: &Path) -> Result<Vec<u8>> {
+    let read = |from: &mut dyn Read| {
+        let mut bytes = Vec::new();
+        from.take(MAX_INPUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    };
+    let bytes = if path == Path::new("-") {
+        read(&mut std::io::stdin().lock()).context("couldn't read the input from standard input")
+    } else {
+        std::fs::File::open(path)
+            .and_then(|mut file| read(&mut file))
+            .with_context(|| format!("couldn't read the input file {}", path.display()))
+    }
+    .map_err(|err| (Failure::Usage, err))?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err((
+            Failure::Usage,
+            anyhow!("the input is too big: a run may be given at most {MAX_INPUT_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Writes an app's output to stdout exactly as it is. A terminal also gets a line break, so
+/// the prompt doesn't end up on the same line.
+fn print_output(output: &[u8]) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(output)
+        .and_then(|()| {
+            if stdout.is_terminal() && !output.ends_with(b"\n") {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.flush()
+        })
+        .context("couldn't write the app's output")
+        .map_err(|err| (Failure::Other, err))
+}
+
 struct RunArgs {
     grants: Vec<Capability>,
     data_dir: PathBuf,
     context: ExecutionContext,
+    input: Option<PathBuf>,
     trusted_keys: Vec<String>,
     repeat: u32,
     quiet: bool,
@@ -498,6 +547,7 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
         grants,
         data_dir,
         context,
+        input,
         trusted_keys: trusted_specs,
         repeat,
         quiet,
@@ -521,6 +571,7 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
             "note: a data point was granted, but there is no person to read it from, so the app gets nothing. Add --person FILE or --as student."
         );
     }
+    let input = input.as_deref().map(read_input).transpose()?;
     let storage = Storage::on_disk(data_dir);
 
     let mut fuel = 0;
@@ -528,11 +579,13 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
     // Unlike fuel and time, memory is not added up over runs: each run starts fresh.
     let mut peak_memory = 0;
     let mut granted = None;
+    let mut output = None;
     for _ in 0..repeat {
         let options = RunOptions {
             allowed: allowed.clone(),
             storage: storage.clone(),
             context: context.clone(),
+            input: input.clone(),
             log: Arc::new(move |line: &str| {
                 if json {
                     eprintln!("{line}");
@@ -547,6 +600,10 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
         elapsed += report.elapsed;
         peak_memory = peak_memory.max(report.peak_memory_bytes);
         granted = Some(report.granted);
+        output = report.output;
+        if let Some(output) = output.as_deref().filter(|_| !json) {
+            print_output(output)?;
+        }
     }
 
     let manifest = app.manifest();
@@ -559,7 +616,8 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
             .filter(|&&c| granted.allows(c))
             .map(|c| c.name())
             .collect();
-        let result = json!({
+        let text = output.as_deref().map(std::str::from_utf8);
+        let mut result = json!({
             "ok": true,
             "name": manifest.name,
             "version": manifest.version.to_string(),
@@ -569,7 +627,13 @@ fn run(path: &Path, args: RunArgs) -> Result<()> {
             "peak_memory_bytes": peak_memory,
             "memory_limit_bytes": memory_limit,
             "granted": capabilities,
+            "output": text.and_then(|text| text.ok()),
         });
+        // JSON text can't hold every byte, so an output that isn't UTF-8 is given in hex.
+        if let (Some(Err(_)), Some(bytes)) = (text, &output) {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            result["output_hex"] = json!(hex);
+        }
         println!("{result}");
     } else if let Some(granted) = granted.filter(|_| !quiet) {
         let person = context

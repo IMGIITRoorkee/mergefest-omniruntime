@@ -92,7 +92,28 @@ omnirt run --as student --grant person.full_name
 
 It prints `Hello, Test Student!`. Without `--grant person.full_name`, the app is stopped as soon as it asks. `examples/mess-menu` does the same with a person file, `omnirt run --person person.toml --grant person.full_name`.
 
-## 6. Hit a limit
+## 6. Take an input and give an output
+
+An app can be given some bytes and hand some back, like calling a function. Neither needs a capability. Put this in `run`:
+
+```rust
+if let Some(bytes) = omnirt_guest::input() {
+    let text = String::from_utf8_lossy(&bytes).to_uppercase();
+    let _ = omnirt_guest::set_output(text.as_bytes());
+}
+```
+
+Rebuild, then give it some text:
+
+```sh
+echo "rajma chawal" | omnirt run --quiet --input -
+```
+
+It prints `RAJMA CHAWAL`. `--input FILE` reads a file instead. The input and the output can each be up to 1 MiB.
+
+Logs and the output both go to stdout. To keep them apart in a script, use [`--json`](#json-output).
+
+## 7. Hit a limit
 
 Put an endless loop (`loop {}`) in `run`, rebuild, and run it. It stops with "fuel limit exceeded". Set `fuel = 9_000_000_000_000` under `[limits]` and it is the time limit that stops it instead.
 
@@ -113,7 +134,9 @@ Both commands still enforce `--trusted-key` in JSON mode.
 A successful run reports the number of runs, total fuel and elapsed milliseconds,
 and the capabilities actually granted. `peak_memory_bytes` is the largest peak
 across all runs (zero for `--repeat 0`). `memory_limit_bytes` is the configured
-per-run memory limit in bytes. Even with `--quiet`, the JSON result is
+per-run memory limit in bytes. `output` is what the app handed back in the last run,
+or `null` if it handed back nothing. If it isn't UTF-8 text, `output` is `null` and
+`output_hex` has the bytes in hex. Even with `--quiet`, the JSON result is
 printed. If a run fails, the command stops and prints only the failure object
 on stdout.
 
@@ -121,7 +144,7 @@ These examples show a successful run, an exhausted fuel budget, a crash and a
 refused storage request, each from a separate invocation.
 
 ```jsonl
-{"elapsed_ms":0,"fuel_used":4,"granted":[],"memory_limit_bytes":67108864,"name":"hello","ok":true,"peak_memory_bytes":65536,"runs":1,"version":"0.1.0"}
+{"elapsed_ms":0,"fuel_used":4,"granted":[],"memory_limit_bytes":67108864,"name":"hello","ok":true,"output":null,"peak_memory_bytes":65536,"runs":1,"version":"0.1.0"}
 {"error":"fuel_limit","exit_code":6,"message":"fuel limit exceeded: the app used all 1000 units of fuel","ok":false}
 {"error":"crash","exit_code":8,"message":"the app crashed: wasm trap: wasm `unreachable` instruction executed","ok":false}
 {"error":"capability_denied","exit_code":4,"message":"the app called `omnirt.storage_get`, which needs the `storage` capability, but it was not granted\nIf you trust this app, allow it with --grant storage","ok":false}
@@ -141,7 +164,7 @@ use `echo $?` immediately after the command.
 | --- | --- |
 | 0 | Success, including help and version |
 | 1 | Other failure, such as writing the output file, starting the runtime, or starting a `[build]` command |
-| 2 | Invalid usage, including an invalid app name for `new`, an unreadable or malformed `--person` file, or an invalid `--trusted-key` or signing key |
+| 2 | Invalid usage, including an invalid app name for `new`, an unreadable or malformed `--person` file, an `--input` that can't be read or is over 1 MiB, or an invalid `--trusted-key` or signing key |
 | 3 | App or bundle could not be read, validated, built, verified against `--trusted-key`, or loaded |
 | 4 | Capability denied |
 | 5 | Memory limit exceeded |

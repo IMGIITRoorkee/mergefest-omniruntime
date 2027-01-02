@@ -961,3 +961,70 @@ fn build_verify_sign_and_run_format_2_bundle() {
     let bad = omnirt(dir.path(), &["build", "hello_world", "--format", "3"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn run_gives_the_app_its_input_and_prints_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    make_app(dir.path(), "upper", "uppercase", "");
+    fs::write(dir.path().join("menu.txt"), "poha\nchai").unwrap();
+
+    // Exactly the app's bytes, with no line break added.
+    let ran = omnirt(dir.path(), &["run", "upper", "--input", "menu.txt"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    assert_eq!(stdout(&ran), "POHA\nCHAI");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_omnirt"))
+        .args(["run", "--quiet", "upper", "--input", "-"])
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"from a pipe").unwrap();
+    assert_eq!(stdout(&child.wait_with_output().unwrap()), "FROM A PIPE");
+}
+
+#[test]
+fn run_refuses_an_input_that_is_missing_or_too_big() {
+    let dir = tempfile::tempdir().unwrap();
+    make_app(dir.path(), "upper", "uppercase", "");
+    let max = 1024 * 1024;
+    fs::write(dir.path().join("most.txt"), vec![b'a'; max]).unwrap();
+    fs::write(dir.path().join("more.txt"), vec![b'a'; max + 1]).unwrap();
+
+    let most = omnirt(dir.path(), &["run", "upper", "--input", "most.txt"]);
+    assert_eq!(most.stdout.len(), max, "{}", stderr(&most));
+
+    for (file, message) in [
+        ("more.txt", "at most 1048576 bytes"),
+        ("missing.txt", "couldn't read the input file missing.txt"),
+    ] {
+        let refused = omnirt(dir.path(), &["run", "upper", "--input", file]);
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(refused.stdout.is_empty());
+        assert!(stderr(&refused).contains(message), "{}", stderr(&refused));
+    }
+}
+
+#[test]
+fn json_run_has_the_output_as_text_or_hex() {
+    let dir = tempfile::tempdir().unwrap();
+    make_app(dir.path(), "upper", "uppercase", "");
+    fs::write(dir.path().join("text"), "chai").unwrap();
+    fs::write(dir.path().join("bytes"), [0, b'a', 0xff]).unwrap();
+
+    let run =
+        |more: &[&str]| json_result(dir.path(), &[&["run", "upper", "--json"], more].concat(), 0).0;
+
+    let text = run(&["--input", "text"]);
+    assert_eq!(text["output"], "CHAI");
+    assert!(text.get("output_hex").is_none());
+
+    let bytes = run(&["--input", "bytes"]);
+    assert_eq!(bytes["output"], serde_json::Value::Null);
+    assert_eq!(bytes["output_hex"], "0041ff");
+
+    let none = run(&[]);
+    assert_eq!(none.get("output"), Some(&serde_json::Value::Null));
+    assert!(none.get("output_hex").is_none());
+}

@@ -5,7 +5,9 @@
 - Apps with the `storage` capability can now delete keys with `omnirt.storage_delete` or the Rust wrapper `omnirt_guest::storage::delete`.
 - `limits.storage_kb` in `app.toml` sets how much an app may store, from 1 KiB to 16 MiB. The default is still 1 MiB.
 - Components can now delete storage keys, and read the time if they have the `clock` capability.
+- Calls to host functions use up fuel: a fixed cost, plus a cost for each byte. Saving to storage costs the most, about 5 million each time.
 - `omnirt new` pins `omnirt-guest` to the release that matches the installed `omnirt`, so new apps no longer follow the default branch.
+- A run can be given an input and hand back an output, up to 1 MiB each: `input_get` and `output_set`, `omnirt_guest::input` and `set_output`, the component interface `omnirt:app/io`, `RunOptions::input` and `RunReport::output`, and `omnirt run --input FILE`.
 - A bundle that uses the same path as a file and as a folder, such as `assets/menu` and `assets/menu/sunday.txt`, is now refused when it's read. Before, it was accepted but couldn't be unpacked.
 - The `app.toml` and bundle readers now have fuzz targets, in `fuzz/`.
 

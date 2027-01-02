@@ -21,4 +21,4 @@ Include the app (a `.wat` file is ideal), its `app.toml`, the command you ran an
 
 ## What isn't protected yet
 
-[docs/security-model.md](docs/security-model.md) lists the known limits, including that bundle signatures are only checked when `--trusted-key` is provided and that fuel accounting does not cover host calls. Reports about those are welcome as ordinary issues.
+[docs/security-model.md](docs/security-model.md) lists the known limits, including that bundle signatures are only checked when `--trusted-key` is provided and that fuel doesn't measure how long a host call takes. Reports about those are welcome as ordinary issues.

@@ -1,0 +1,19 @@
+manifest_version = 1
+
+[app]
+name = "uppercase"
+version = "0.1.0"
+description = "Gives back the text it's given, in capital letters."
+
+[build]
+command = ["cargo", "build", "--target", "wasm32-unknown-unknown", "--release"]
+
+[execution]
+# Built by `omnirt build` (using `build.command` above) in this folder.
+entry = "target/wasm32-unknown-unknown/release/uppercase.wasm"
+
+[limits]
+memory_mb = 16
+timeout_ms = 1000
+
+# No [capabilities]: reading the input and setting the output don't need any.

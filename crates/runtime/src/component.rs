@@ -11,7 +11,7 @@ pub(super) fn load(
     let component = Component::from_binary(engine, bytes).map_err(invalid)?;
     for (name, _) in component.component_type().imports(engine) {
         match name {
-            "omnirt:app/logging@0.1.0" => {}
+            "omnirt:app/logging@0.1.0" | "omnirt:app/io@0.1.0" => {}
             "omnirt:app/storage@0.1.0" => {
                 if !manifest.capabilities.contains(&Capability::Storage) {
                     return Err(LoadError::MissingCapability {

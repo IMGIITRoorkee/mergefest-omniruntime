@@ -34,6 +34,8 @@ mod sys {
             buf_len: usize,
         ) -> i32;
         pub fn clock_now() -> u32;
+        pub fn input_get(buf: *mut u8, buf_len: usize) -> i32;
+        pub fn output_set(ptr: *const u8, len: usize) -> i32;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +61,12 @@ mod sys {
         pub unsafe fn clock_now() -> u32 {
             outside()
         }
+        pub unsafe fn input_get(_: *mut u8, _: usize) -> i32 {
+            outside()
+        }
+        pub unsafe fn output_set(_: *const u8, _: usize) -> i32 {
+            outside()
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub use outside::*;
@@ -69,6 +77,56 @@ pub fn log(message: &str) {
     // SAFETY: the pointer and length describe `message`, which outlives the call.
     unsafe { sys::log(message.as_ptr(), message.len()) }
 }
+
+/// Reads the input this run was given, such as the file in `omnirt run --input FILE`.
+/// Returns `None` if there isn't one. An empty input is `Some` with no bytes.
+pub fn input() -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 1024];
+    loop {
+        // SAFETY: the pointer and length describe a live buffer, and the host writes at most
+        // `buf.len()` bytes.
+        let n = unsafe { sys::input_get(buf.as_mut_ptr(), buf.len()) };
+        // -1 means there is no input.
+        let len = usize::try_from(n).ok()?;
+        if len <= buf.len() {
+            buf.truncate(len);
+            return Some(buf);
+        }
+        // The buffer was too small, so nothing was copied. Grow it and ask again.
+        buf.resize(len, 0);
+    }
+}
+
+/// Sets the output this run hands back. Each run has one output, so setting it again
+/// replaces it. If the output is too big, the one set before stays.
+pub fn set_output(output: &[u8]) -> Result<(), OutputError> {
+    // SAFETY: the pointer and length describe `output`, which outlives the call.
+    match unsafe { sys::output_set(output.as_ptr(), output.len()) } {
+        0 => Ok(()),
+        -2 => Err(OutputError::TooLarge),
+        other => Err(OutputError::Unknown(other)),
+    }
+}
+
+/// The host refused an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputError {
+    /// The output is over 1 MiB.
+    TooLarge,
+    /// A status code this version of the crate doesn't know.
+    Unknown(i32),
+}
+
+impl std::fmt::Display for OutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("the output is over 1 MiB"),
+            Self::Unknown(code) => write!(f, "setting the output failed with status {code}"),
+        }
+    }
+}
+
+impl std::error::Error for OutputError {}
 
 /// The app's own key-value storage. Needs `storage = true` under `[capabilities]` in
 /// `app.toml`, and the host must grant it; otherwise these calls stop the app.

@@ -40,6 +40,7 @@ imports logging. To inspect the actual imports, run
 | storage | Declare storage | Requires a grant. Byte keys and values use the existing per-app store. A missing key returns none. Deleting a key returns whether it existed. Invalid keys and quota errors are typed results. |
 | clock | Declare clock | Requires a grant. `now` returns whole seconds since 1970-01-01 00:00 UTC as a `u64`, and the same time for the whole run. |
 | data-points | Declare at least one data point | The requested name must be supported and granted. Missing person or value returns none. |
+| io | None | `input` returns the run's input, or none. `set-output` sets its output, and gives `too-large` for more than 1 MiB. |
 
 ## Loading and execution
 

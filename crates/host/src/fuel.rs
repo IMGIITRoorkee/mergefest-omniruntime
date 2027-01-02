@@ -12,7 +12,8 @@ use wasmtime::{AsContextMut, Trap};
 
 /// Any call.
 pub const CALL: u64 = 500;
-/// Each byte copied out of or into the app: keys, values, log text, data points.
+/// Each byte copied out of or into the app: keys, values, log text, data points,
+/// input and output.
 pub const COPIED_BYTE: u64 = 2;
 /// `storage_set` and `storage_delete`, on top of [`CALL`]: they save to disk.
 pub const STORAGE_CHANGE: u64 = 5_000_000;

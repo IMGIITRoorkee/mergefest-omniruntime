@@ -7,6 +7,7 @@
 - Components can now delete storage keys, and read the time if they have the `clock` capability.
 - Calls to host functions use up fuel: a fixed cost, plus a cost for each byte. Saving to storage costs the most, about 5 million each time.
 - `omnirt new` pins `omnirt-guest` to the release that matches the installed `omnirt`, so new apps no longer follow the default branch.
+- A run can be given an input and hand back an output, up to 1 MiB each: `input_get` and `output_set`, `omnirt_guest::input` and `set_output`, the component interface `omnirt:app/io`, `RunOptions::input` and `RunReport::output`, and `omnirt run --input FILE`.
 
 ## 0.1.0 (2026-12-20), early preview
 

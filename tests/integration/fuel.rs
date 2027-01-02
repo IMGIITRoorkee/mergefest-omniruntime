@@ -5,15 +5,15 @@ use std::collections::BTreeSet;
 use omnirt_host::fuel::{CALL, COPIED_BYTE, SAVED_BYTE, STORAGE_CHANGE};
 use omnirt_host::{ExecutionContext, Person, Storage};
 use omnirt_manifest::Capability;
-use omnirt_runtime::{LimitExceeded, RunError, RunReport};
+use omnirt_runtime::{LimitExceeded, RunError, RunOptions, RunReport};
 
-use crate::support::{Logs, bundle_of, load, storage, wasm};
+use crate::support::{Logs, bundle, bundle_of, load, storage, wasm};
 
 const CAPABILITIES: &str =
     "[capabilities]\nstorage = true\nclock = true\ndata_points = [\"person.full_name\"]\n";
 
 /// Runs `body` in a module that imports every host function. Its memory starts with the
-/// key `k`, and has `person.full_name` at 16.
+/// key `k`, and has `person.full_name` at 16. The run has an input of 300 bytes.
 fn run(body: &str, limits: &str, storage: &Storage) -> Result<RunReport, RunError> {
     let wat = format!(
         r#"(module
@@ -23,6 +23,8 @@ fn run(body: &str, limits: &str, storage: &Storage) -> Result<RunReport, RunErro
             (import "omnirt" "storage_delete" (func $delete (param i32 i32) (result i32)))
             (import "omnirt" "data_point_get" (func $point (param i32 i32 i32 i32) (result i32)))
             (import "omnirt" "clock_now" (func $now (result i32)))
+            (import "omnirt" "input_get" (func $input (param i32 i32) (result i32)))
+            (import "omnirt" "output_set" (func $output (param i32 i32) (result i32)))
             (memory (export "memory") 1)
             (data (i32.const 0) "k")
             (data (i32.const 16) "person.full_name")
@@ -40,7 +42,10 @@ fn run(body: &str, limits: &str, storage: &Storage) -> Result<RunReport, RunErro
         Capability::Clock,
         Capability::PersonFullName,
     ]);
-    app.run(Logs::default().options_with(allowed, storage, context))
+    app.run(RunOptions {
+        input: Some(vec![7; 300]),
+        ..Logs::default().options_with(allowed, storage, context)
+    })
 }
 
 #[test]
@@ -68,6 +73,17 @@ fn each_call_costs_what_the_docs_say() {
             "(drop (call $point (i32.const 16) (i32.const 16) (i32.const 64) (i32.const 100)))",
             CALL + (16 + 8) * COPIED_BYTE,
         );
+        costs(
+            "(drop (call $input (i32.const 64) (i32.const 300)))",
+            CALL + 300 * COPIED_BYTE,
+        );
+        // Nothing is copied when the input doesn't fit, or the output is over the limit.
+        costs("(drop (call $input (i32.const 64) (i32.const 299)))", CALL);
+        costs(
+            "(drop (call $output (i32.const 64) (i32.const 400)))",
+            CALL + 400 * COPIED_BYTE,
+        );
+        costs("(drop (call $output (i32.const 0) (i32.const -1)))", CALL);
         // The first write finds nothing stored, the second 1001 bytes.
         let set = CALL + 1001 * COPIED_BYTE + STORAGE_CHANGE;
         costs(SET, set);
@@ -86,6 +102,22 @@ fn each_call_costs_what_the_docs_say() {
             CALL + COPIED_BYTE + STORAGE_CHANGE + 1001 * SAVED_BYTE,
         );
     }
+}
+
+#[test]
+fn a_component_pays_for_its_input_and_output() {
+    let app = load(&bundle("component-io", "")).unwrap();
+    let used = |len: usize| {
+        let report = app.run(RunOptions {
+            input: Some(vec![7; len]),
+            ..RunOptions::default()
+        });
+        report.unwrap().fuel_used
+    };
+    // The same bytes come in and go out. The app's own instructions use some fuel as well.
+    let more = used(100_000) - used(0);
+    let cost = 2 * 100_000 * COPIED_BYTE;
+    assert!((cost..cost + 50_000).contains(&more), "{more}, not {cost}");
 }
 
 #[test]

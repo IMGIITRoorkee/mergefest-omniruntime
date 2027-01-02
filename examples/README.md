@@ -1,6 +1,6 @@
 # Examples
 
-One C app and three Rust apps using [`omnirt-guest`](../crates/guest).
+One C app and four Rust apps using [`omnirt-guest`](../crates/guest).
 
 | App | Shows |
 | --- | --- |
@@ -8,6 +8,7 @@ One C app and three Rust apps using [`omnirt-guest`](../crates/guest).
 | [`hello-c`](hello-c) | Calls the same host logger from C without libc. |
 | [`simple-counter`](simple-counter) | The storage capability: counts its own runs. |
 | [`mess-menu`](mess-menu) | A data point: greets the person using it by name, read with `person.full_name`. |
+| [`uppercase`](uppercase) | Input and output: gives back the text it's given, in capital letters. |
 
 ## Rust
 
@@ -44,6 +45,16 @@ omnirt run --person person.toml --grant person.full_name
 ```
 
 It prints "Hello, Rahul Sharma!" and the menu. Without `--grant person.full_name`, the app is stopped as soon as it asks for the name.
+
+`uppercase` changes the text it's given and hands it back:
+
+```sh
+cd examples/uppercase
+omnirt build
+echo "rajma chawal" | omnirt run --quiet --input -
+```
+
+It prints "RAJMA CHAWAL". `--input FILE` reads a file instead.
 
 ## Component example
 

@@ -1,6 +1,6 @@
 # Capability system
 
-An app can compute and log without asking anyone. Anything more needs a **capability**: a permission for one thing, such as using storage or reading the name of the person using the app.
+An app can compute, log, read the input it's given and hand back an output without asking anyone. Anything more needs a **capability**: a permission for one thing, such as using storage or reading the name of the person using the app.
 
 ## What the loader checks
 

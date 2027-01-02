@@ -9,7 +9,7 @@ flowchart TD
   C -->|runtime: compile, check imports and exports| D[App]
   D -->|runtime: new instance with limits, grants and execution context| E[the app's run function]
   E -->|calls a host function| F[host: check the capability, check pointers]
-  F --> G[log, storage, or a granted data point]
+  F --> G[log, input, output, storage, or a granted data point]
 ```
 
 1. **Describe.** `manifest` reads `app.toml` and checks every value.

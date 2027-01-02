@@ -1,5 +1,5 @@
 //! Synchronous component bindings for the same host state used by core modules.
-use super::{HostError, HostState, StorageError, fuel, storage as app_storage};
+use super::{HostError, HostState, MAX_OUTPUT_BYTES, StorageError, fuel, storage as app_storage};
 use wasmtime::StoreContextMut;
 use wasmtime::component::Linker;
 
@@ -9,7 +9,7 @@ wasmtime::component::bindgen!({
     imports: { default: trappable },
 });
 
-use omnirt::app::{clock, data_points, logging, storage};
+use omnirt::app::{clock, data_points, io, logging, storage};
 
 /// Adds every interface to `linker`. `get` finds the [`HostState`] in the store.
 ///
@@ -79,6 +79,20 @@ pub fn add_to_linker<T: 'static>(
             fuel::charge(&mut store, fuel::copying(len))?;
             Ok((value,))
         },
+    )?;
+
+    let mut io = linker.instance("omnirt:app/io@0.1.0")?;
+    io.func_wrap("input", move |mut store: StoreContextMut<'_, T>, (): ()| {
+        let len = get(store.data_mut()).input.as_ref().map_or(0, |i| i.len());
+        fuel::charge(&mut store, fuel::CALL + fuel::copying(len))?;
+        Ok((io::Host::input(get(store.data_mut()))?,))
+    })?;
+    io.func_wrap(
+        "set-output",
+        move |mut store: StoreContextMut<'_, T>, (output,): (Vec<u8>,)| {
+            fuel::charge(&mut store, fuel::CALL + fuel::copying(output.len()))?;
+            Ok((io::Host::set_output(get(store.data_mut()), output)?,))
+        },
     )
 }
 
@@ -127,6 +141,20 @@ impl clock::Host for HostState {
 impl data_points::Host for HostState {
     fn get(&mut self, name: String) -> wasmtime::Result<Option<String>> {
         self.read_data_point(&name)
+    }
+}
+
+impl io::Host for HostState {
+    fn input(&mut self) -> wasmtime::Result<Option<Vec<u8>>> {
+        Ok(self.input.as_ref().map(|input| input.to_vec()))
+    }
+
+    fn set_output(&mut self, output: Vec<u8>) -> wasmtime::Result<Result<(), io::OutputError>> {
+        if output.len() > MAX_OUTPUT_BYTES {
+            return Ok(Err(io::OutputError::TooLarge));
+        }
+        self.output = Some(output);
+        Ok(Ok(()))
     }
 }
 

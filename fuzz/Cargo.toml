@@ -1,0 +1,37 @@
+[package]
+name = "omnirt-fuzz"
+description = "Fuzz targets for the readers that take files from strangers."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+blake3 = "1.8"
+libfuzzer-sys = "0.4"
+omnirt-bundle = { path = "../crates/bundle" }
+omnirt-manifest = { path = "../crates/manifest" }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+zstd = "0.13"
+
+# Its own workspace, so `cargo test --workspace` in the root doesn't build libFuzzer.
+[workspace]
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
+test = false
+doc = false
+bench = false

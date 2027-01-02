@@ -40,6 +40,7 @@ You need Rust 1.97 or newer, installed with [rustup](https://rustup.rs).
 | `crates/guest` | The library apps use | writing apps in Rust |
 | `examples/` | Two apps | examples |
 | `tests/` | End-to-end tests and the small test apps they run | tests |
+| `fuzz/` | Fuzz targets for `app.toml` and `.omni` files | the readers in `crates/manifest` and `crates/bundle` |
 
 [docs/architecture.md](docs/architecture.md) explains how a run goes through them.
 
@@ -54,6 +55,36 @@ cargo test --workspace
 ```
 
 CI runs the same ones on your pull request, on the newest Rust and on 1.97, and also builds and runs both examples.
+
+## Fuzzing
+
+`app.toml` and `.omni` files come from strangers, so `fuzz/` feeds their readers huge amounts of broken input.
+Run it if you change `crates/manifest` or `crates/bundle`:
+
+| Target | Reads with | Besides not crashing, checks that |
+| --- | --- | --- |
+| `manifest` | `Manifest::from_str` | an accepted manifest keeps the rules for names, the entry path and limits, and a refused one says why |
+| `bundle` | `Bundle::read` | an accepted bundle has safe paths that can be unpacked, and is the same bundle after packing it again in either format |
+
+You need nightly Rust and [`cargo fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html). In the root of the repository:
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+cargo run --manifest-path fuzz/Cargo.toml --example seeds
+cargo +nightly fuzz run manifest -- -max_total_time=600 -timeout=10
+cargo +nightly fuzz run bundle -- -max_total_time=600 -timeout=10
+```
+
+`seeds` writes the files to start from, made from the examples. Each run stops after 10 minutes, or as soon as it finds a problem.
+Most random changes to a bundle only break a checksum, so `fuzz/src/lib.rs` changes one file in it and then corrects the sizes, checksums and hashes. In `app.toml`, it often changes a single value.
+
+When it finds a problem, it saves the input in `fuzz/artifacts/` and prints the command to run it again. Fix the reader, and add a test for it to the crate's own tests, so `cargo test` covers it too.
+If the input lets an app do something it shouldn't, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+`cargo fuzz` doesn't support Windows, so run it in WSL there.
+
+CI runs each target for a minute on every pull request, with the address sanitizer on.
 
 ## Picking an issue
 
